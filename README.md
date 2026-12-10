@@ -2,7 +2,7 @@
 
 End-to-end **Special Extended Tower Number Field Sieve (SexTNFS)** solver for the [ecdlp.live](https://ecdlp.live/curve/mnt4-126) **MNT4-126** pairing-friendly curve ($k = 4$, 126-bit prime order $r$, 504-bit target field $\mathbb{F}_{p^4}^*$).
 
-Because Stages 1–4 depend only on the curve and target field (not the daily public key $Q$), the precomputed virtual logarithm database (`data/vlogs.bin`) and relation set (`data/relations_final.txt`) can be reused to break any new daily round on CPU in **~5–10 minutes**.
+Because Stages 1–4 depend only on the curve and target field (not the daily public key $Q$), the precomputed virtual logarithm database (`data/vlogs_full.bin`, 2,454,358 ideals) and universal generator cache (`data/vl_g_cache.bin`) can be reused to break any new daily round on Apple Silicon in **~5–15 seconds** (using a Bernstein $P(2^{22})$ product-tree Stage 5A + Metal GPU 4D lattice siever Stage 5B).
 
 ## Directory Layout
 
@@ -32,10 +32,10 @@ Stages 1–4 are already complete for MNT4-126; the steps below document how the
 ### 1. Build Binaries (macOS Apple Silicon)
 
 ```bash
-clang++ -std=c++20 -O3 -Isrc src/siever.mm  -o bin/siever  -framework Metal -framework Foundation -lpthread
-clang++ -std=c++20 -O3 -Isrc src/filter.cpp -o bin/filter  -lpthread
-clang++ -std=c++20 -O3 -Isrc src/linalg.mm  -o bin/linalg  -framework Metal -framework Foundation -lpthread
-clang++ -std=c++20 -O3 -Isrc src/descent.cpp -o bin/descent -lpthread
+clang++ -std=c++20 -O3 -mcpu=native -Isrc src/siever.mm  -o bin/siever  -framework Metal -framework Foundation -lpthread
+clang++ -std=c++20 -O3 -mcpu=native -Isrc src/filter.cpp -o bin/filter  -lpthread
+clang++ -std=c++20 -O3 -mcpu=native -Isrc src/linalg.mm  -o bin/linalg  -framework Metal -framework Foundation -lpthread
+clang++ -std=c++20 -O3 -mcpu=native -Isrc src/descent.mm -o bin/descent -framework Metal -framework Foundation -lpthread
 ```
 
 *(CUDA ports `src/sieve_cuda.cu`, `src/linalg_cuda.cu`, and `src/run_cuda_burst.sh` are also included for multi-GPU bursts.)*
@@ -66,32 +66,32 @@ Run GPU Wiedemann + FLINT Half-GCD Berlekamp-Massey (`src/flint_bm.py`) and back
 
 ---
 
-## Fast Daily Solve (~5–10 Minutes on CPU)
+## Fast Daily Solve (~5–15 Seconds on Apple Silicon)
 
-With `data/vlogs.bin` and `data/relations_final.txt` already precomputed, solving a new daily challenge from [ecdlp.live/curve/mnt4-126](https://ecdlp.live/curve/mnt4-126) takes 3 steps:
-
-### Step 1: Compute Tate Pairing Targets
-
-Map $G, Q \in E(\mathbb{F}_p)[r]$ into $\mu_r \subset \mathbb{F}_{p^4}^*$ via $g_T = e_T(G, Q_2)$ and $h_T = e_T(Q, Q_2)$, verify bilinearity, and write `data/targets.json`:
+With `data/vlogs_full.bin` (2,454,358 resolved ideals, built once via `./bin/descent --build-cache`) and `data/vl_g_cache.bin` precomputed, solving any new daily challenge from [ecdlp.live/curve/mnt4-126](https://ecdlp.live/curve/mnt4-126) is a single command:
 
 ```bash
-python3 src/pairing_mnt4_126.py --round <ROUND> --qx <Qx_HEX> --qy <Qy_HEX>
+python3 src/daily_solve.py --submit
 ```
 
-### Step 2: Stage 5 Individual Logarithm Descent
-
-Run 8D LLL degree-3 initial smoothing (assisted by `python-flint` via `src/flint_smooth.py`) and recursive 4D special-$q$ descent into `data/vlogs.bin`:
+To snipe the next midnight UTC round drop automatically (preventing macOS sleep):
 
 ```bash
-./bin/descent --dir data --src-dir src
+caffeinate -is python3 src/daily_solve.py --wait-next --submit
 ```
 
-This prints the recovered 126-bit private key `d (hex)`.
+### Manual 3-Step Pipeline
 
-### Step 3: Verify $d \cdot G = Q$ and Submit Proof
-
-Verify the key on-curve, sign the canonical `ecdlp.live` message using RFC 6979 low-$s$ ECDSA-SHA256 (IEEE P1363), archive the key in `keys/` and proof in `proofs/`, and submit:
-
-```bash
-python3 src/prove.py --d <D_HEX> --handle DrWhax --round <ROUND> --submit
-```
+1. **Compute Tate Pairing Targets** (`data/targets.json`):
+   ```bash
+   python3 src/pairing_mnt4_126.py --round <ROUND> --qx <Qx_HEX> --qy <Qy_HEX>
+   ```
+2. **Stage 5 Individual Logarithm Descent** (15-core 8D LLL + Bernstein $P(2^{22})$ product tree + in-process `libflint` Stage 5A, Metal GPU 4D special-$q$ lattice siever `src/descent_sieve.metal` Stage 5B):
+   ```bash
+   ./bin/descent --dir data --src-dir src
+   ```
+   *(Run `./bin/descent --verify-math` to self-test modular arithmetic, degree-3 norms, FLINT, and the Bernstein product tree.)*
+3. **Verify $d \cdot G = Q$ and Submit Proof**:
+   ```bash
+   python3 src/prove.py --d <D_HEX> --handle DrWhax --round <ROUND> --submit
+   ```

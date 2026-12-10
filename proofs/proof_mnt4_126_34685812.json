@@ -1,0 +1,11 @@
+{
+  "d_hex": "0x17048d9590f5ce34c40297555d1f10bc",
+  "payload": {
+    "curve_id": "mnt4-126",
+    "round": 34685812,
+    "handle": "DrWhax",
+    "signature_hex": "2145f315d39db495b5dfc82332576a1c112ccfa75a547505443b02ba088877d6",
+    "client_meta": "solved by DrWhax (SexTNFS CUDA + M5 Pro Metal)",
+    "compute_ms": 9565
+  }
+}
