@@ -16,8 +16,12 @@ DATA_DIR = os.path.join(ROOT_DIR, "data")
 API_URL  = "https://ecdlp.live/api/curve/mnt4-126"
 
 
-def fetch_live_round():
-    req = urllib.request.Request(API_URL, headers={"User-Agent": "mnt4-126-sextnfs/2.0"})
+def fetch_live_round(bust_cache=False):
+    url = f"{API_URL}?_={int(time.time() * 1000)}" if bust_cache else API_URL
+    headers = {"User-Agent": "mnt4-126-sextnfs/2.0"}
+    if bust_cache:
+        headers["Cache-Control"] = "no-cache"
+    req = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(req, timeout=15) as resp:
         data = json.loads(resp.read().decode("utf-8"))
     pk = data["curve"]["publicKey"]
@@ -51,11 +55,11 @@ def main():
         print(f"[sniper] Waiting for round > {old_round} (nextDropSec={next_drop}, ~{max(0.0, target_epoch - time.time()):.0f}s remaining)...")
         while True:
             rem = target_epoch - time.time()
-            if rem > 5.0:
-                time.sleep(min(rem - 2.0, 30.0))
+            if rem > 1.0:
+                time.sleep(min(rem - 0.5, 30.0))
                 continue
             try:
-                r2, qx2, qy2, d2, nd2 = fetch_live_round()
+                r2, qx2, qy2, d2, nd2 = fetch_live_round(bust_cache=True)
                 if r2 > old_round:
                     round_id, qx, qy, utc_date, next_drop = r2, qx2, qy2, d2, nd2
                     print(f"[sniper] NEW ROUND DROPPED: {round_id} ({utc_date})!")
