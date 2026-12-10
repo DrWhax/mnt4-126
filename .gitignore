@@ -1,0 +1,17 @@
+# Large precomputed SexTNFS datasets & archives
+data/*.bin
+data/*.txt
+data/*.gz
+data/*.tar.gz
+backup/
+
+# Compiled native binaries (rebuilt from src/)
+bin/
+
+# Logs, caches, temp files
+*.log
+__pycache__/
+*.pyc
+.DS_Store
+.bbs.db
+.sieve_passes_done
