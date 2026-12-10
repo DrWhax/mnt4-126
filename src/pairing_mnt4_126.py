@@ -23,17 +23,6 @@ DEFAULT_ROUND = 34657012
 DEFAULT_Qx = 0x2007de50f16da5a1e4a9e14777100074
 DEFAULT_Qy = 0x29041a1c0e0c464d4d88b3f74e8663bc
 
-ap = argparse.ArgumentParser(description="Compute MNT4-126 Tate pairing targets (g_T, h_T)")
-ap.add_argument("--round", type=int, default=DEFAULT_ROUND)
-ap.add_argument("--qx", type=str, default=hex(DEFAULT_Qx))
-ap.add_argument("--qy", type=str, default=hex(DEFAULT_Qy))
-ap.add_argument("--out", type=str, default=os.path.join(ROOT_DIR, "data", "targets.json"))
-args = ap.parse_args()
-
-ROUND = args.round
-Qx = int(args.qx, 0)
-Qy = int(args.qy, 0)
-
 x_abs = 8261653936315654576 # p = x_abs^2 - x_abs + 1, r = x_abs^2 + 1
 assert x_abs * x_abs - x_abs + 1 == p
 assert x_abs * x_abs + 1 == r
@@ -107,11 +96,9 @@ def ec_mul(P, k):
         k >>= 1
     return res
 
-# Verify G and Q are on E(F_p) and have order r
+# Verify G is on E(F_p) and has order r
 assert (Gy*Gy - (Gx**3 + a*Gx + b)) % p == 0
-assert (Qy*Qy - (Qx**3 + a*Qx + b)) % p == 0
 assert ec_mul((Gx, Gy), r) is None
-assert ec_mul((Qx, Qy), r) is None
 
 # --- Find a point Q_2 in E(F_{p^4}) \ E(F_p) so that Tate pairing e_T(G, Q_2) != 1 ---
 # Note: For Tate pairing e_T(P, Q_2) = f_{r, P}(Q_2)^{(p^4 - 1)/r}, Q_2 does NOT even need to have order r!
@@ -215,34 +202,58 @@ def tate_pairing(P, Q2):
     f1 = fp4_mul(f_conj, fp4_inv(f))
     return fp4_pow(f1, (p*p + 1) // r)
 
-t0 = time.time()
-g_T = tate_pairing((Gx, Gy), Q2)
-h_T = tate_pairing((Qx, Qy), Q2)
-print(f"Computed g_T and h_T in {(time.time()-t0)*1000:.1f} ms!")
-assert g_T != FP4_ONE and fp4_pow(g_T, r) == FP4_ONE
-assert h_T != FP4_ONE and fp4_pow(h_T, r) == FP4_ONE
+_CACHED_G_T = None
 
-# Verify bilinearity on known scalar d_test!
-d_test = 0x3141592653589793deadbeef1234567
-P_test = ec_mul((Gx, Gy), d_test)
-e_test = tate_pairing(P_test, Q2)
-assert e_test == fp4_pow(g_T, d_test), "BILINEARITY FAILED!"
-print("BILINEARITY VERIFIED: e_T(d_test * G, Q2) == e_T(G, Q2)^d_test (EXACT!)")
+def compute_targets(qx: int, qy: int):
+    """Fast in-process Tate pairing (~2.5ms when g_T is cached!)"""
+    global _CACHED_G_T
+    assert (qy*qy - (qx**3 + a*qx + b)) % p == 0
+    if _CACHED_G_T is None:
+        _CACHED_G_T = tate_pairing((Gx, Gy), Q2)
+    h_T = tate_pairing((qx, qy), Q2)
+    return _CACHED_G_T, h_T
 
-# Save targets to targets.json
-data = {
-    "curve": "mnt4-126",
-    "round": ROUND,
-    "p": hex(p),
-    "r": hex(r),
-    "x_abs": x_abs,
-    "G": [hex(Gx), hex(Gy)],
-    "Q": [hex(Qx), hex(Qy)],
-    "poly": {"h": [2, 1, 1], "g0": [x_abs, 5], "f2": [1, 10], "f0": [-49, -20]},
-    "g_T": [[hex(g_T[0][0]), hex(g_T[0][1])], [hex(g_T[1][0]), hex(g_T[1][1])]],
-    "h_T": [[hex(h_T[0][0]), hex(h_T[0][1])], [hex(h_T[1][0]), hex(h_T[1][1])]],
-}
-os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
-with open(args.out, "w") as out:
-    json.dump(data, out, indent=2)
-print(f"Saved MNT4-126 pairing targets (round {ROUND}) to {args.out}!")
+def write_targets_json(round_id: int, qx: int, qy: int, g_T, h_T, out_path: str):
+    data = {
+        "curve": "mnt4-126",
+        "round": round_id,
+        "p": hex(p),
+        "r": hex(r),
+        "x_abs": x_abs,
+        "G": [hex(Gx), hex(Gy)],
+        "Q": [hex(qx), hex(qy)],
+        "poly": {"h": [2, 1, 1], "g0": [x_abs, 5], "f2": [1, 10], "f0": [-49, -20]},
+        "g_T": [[hex(g_T[0][0]), hex(g_T[0][1])], [hex(g_T[1][0]), hex(g_T[1][1])]],
+        "h_T": [[hex(h_T[0][0]), hex(h_T[0][1])], [hex(h_T[1][0]), hex(h_T[1][1])]],
+    }
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    with open(out_path, "w") as out:
+        json.dump(data, out, indent=2)
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser(description="Compute MNT4-126 Tate pairing targets (g_T, h_T)")
+    ap.add_argument("--round", type=int, default=DEFAULT_ROUND)
+    ap.add_argument("--qx", type=str, default=hex(DEFAULT_Qx))
+    ap.add_argument("--qy", type=str, default=hex(DEFAULT_Qy))
+    ap.add_argument("--out", type=str, default=os.path.join(ROOT_DIR, "data", "targets.json"))
+    args = ap.parse_args()
+
+    ROUND = args.round
+    Qx = int(args.qx, 0)
+    Qy = int(args.qy, 0)
+
+    t0 = time.time()
+    g_T, h_T = compute_targets(Qx, Qy)
+    print(f"Computed g_T and h_T in {(time.time()-t0)*1000:.1f} ms!")
+    assert g_T != FP4_ONE and fp4_pow(g_T, r) == FP4_ONE
+    assert h_T != FP4_ONE and fp4_pow(h_T, r) == FP4_ONE
+
+    # Verify bilinearity on known scalar d_test!
+    d_test = 0x3141592653589793deadbeef1234567
+    P_test = ec_mul((Gx, Gy), d_test)
+    e_test = tate_pairing(P_test, Q2)
+    assert e_test == fp4_pow(g_T, d_test), "BILINEARITY FAILED!"
+    print("BILINEARITY VERIFIED: e_T(d_test * G, Q2) == e_T(G, Q2)^d_test (EXACT!)")
+
+    write_targets_json(ROUND, Qx, Qy, g_T, h_T, args.out)
+    print(f"Saved MNT4-126 pairing targets (round {ROUND}) to {args.out}!")

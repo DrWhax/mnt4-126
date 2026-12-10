@@ -10,12 +10,17 @@
 #import <Metal/Metal.h>
 #include <pthread.h>
 #include <pthread/qos.h>
+#ifdef __aarch64__
+#include <arm_neon.h>
+#endif
 
 #include "common.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <functional>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -166,6 +171,7 @@ struct FlintAPI {
     void (*fmpz_set)(fmpz_t, const fmpz_t) = nullptr;
     void (*fmpz_set_ui)(fmpz_t, flint_ulong) = nullptr;
     void (*fmpz_set_ui_array)(fmpz_t, const flint_ulong *, flint_slong) = nullptr;
+    void (*fmpz_get_ui_array)(flint_ulong *, flint_slong, const fmpz_t) = nullptr;
     flint_ulong (*fmpz_get_ui)(const fmpz_t) = nullptr;
     size_t (*fmpz_bits)(const fmpz_t) = nullptr;
     int (*fmpz_is_probabprime)(const fmpz_t) = nullptr;
@@ -200,6 +206,7 @@ struct FlintAPI {
         fmpz_set            = (void(*)(fmpz_t, const fmpz_t))dlsym(handle, "fmpz_set");
         fmpz_set_ui         = (void(*)(fmpz_t, flint_ulong))dlsym(handle, "fmpz_set_ui");
         fmpz_set_ui_array   = (void(*)(fmpz_t, const flint_ulong*, flint_slong))dlsym(handle, "fmpz_set_ui_array");
+        fmpz_get_ui_array   = (void(*)(flint_ulong*, flint_slong, const fmpz_t))dlsym(handle, "fmpz_get_ui_array");
         fmpz_get_ui         = (flint_ulong(*)(const fmpz_t))dlsym(handle, "fmpz_get_ui");
         fmpz_bits           = (size_t(*)(const fmpz_t))dlsym(handle, "fmpz_bits");
         fmpz_is_probabprime = (int(*)(const fmpz_t))dlsym(handle, "fmpz_is_probabprime");
@@ -214,7 +221,7 @@ struct FlintAPI {
         fmpz_factor_smooth  = (void(*)(fmpz_factor_t, const fmpz_t, flint_slong, int))dlsym(handle, "fmpz_factor_smooth");
         fmpz_factor_expand  = (void(*)(fmpz_t, const fmpz_factor_t))dlsym(handle, "fmpz_factor_expand");
         flint_cleanup       = (void(*)())dlsym(handle, "flint_cleanup");
-        return fmpz_clear && fmpz_set && fmpz_set_ui && fmpz_set_ui_array && fmpz_get_ui && fmpz_bits &&
+        return fmpz_clear && fmpz_set && fmpz_set_ui && fmpz_set_ui_array && fmpz_get_ui_array && fmpz_get_ui && fmpz_bits &&
                fmpz_is_probabprime && fmpz_equal && fmpz_mul && fmpz_mod && fmpz_gcd && fmpz_divexact &&
                fmpz_factor_init && fmpz_factor_clear && fmpz_factor &&
                fmpz_factor_smooth && fmpz_factor_expand && flint_cleanup;
@@ -747,33 +754,68 @@ static inline U384 norm_Kf_deg3_fast(const i64 c[8]) {
 // Multi-Stage Weight-Scheduled 8D LLL for 126-bit Lattice (exact i128 basis!)
 // ============================================================================
 static void lll_8d_i128(i128 B[8][8], double delta = 0.99) {
-    static const double STAGES[5][8] = {
-        {1.0, 1.0, 1e28, 1e28, 1e28, 1e28, 1e28, 1e28},
-        {1.0, 1.0, 1e19, 1e19, 1e19, 1e19, 1e19, 1e19},
-        {1.0, 1.0, 1e10, 1e10, 1e10, 1e10, 1e10, 1e10},
-        {1.0, 1.0, 1e4,  1e4,  1e4,  1e4,  1e4,  1e4 },
+    // 4-stage weight schedule (ratio 1e10 = 33b/stage, safe in 53-bit IEEE-754 double!)
+    static const double STAGES[4][8] = {
+        {1.0, 1.0, 1e27, 1e27, 1e27, 1e27, 1e27, 1e27},
+        {1.0, 1.0, 1e17, 1e17, 1e17, 1e17, 1e17, 1e17},
+        {1.0, 1.0, 1e7,  1e7,  1e7,  1e7,  1e7,  1e7 },
         {1.0, 1.0, 2.5,  2.5,  7.0,  7.0,  18.0, 18.0},
     };
-    double Bs[8][8], mu[8][8], Bn[8];
+    alignas(16) double Bw[8][8], Bs[8][8], mu[8][8], Bn[8];
 
-    for (int st = 0; st < 5; ++st) {
+    auto dot8 = [](const double a[8], const double b[8]) -> double {
+#ifdef __aarch64__
+        float64x2_t s0 = vmulq_f64(vld1q_f64(a + 0), vld1q_f64(b + 0));
+        float64x2_t s1 = vmulq_f64(vld1q_f64(a + 2), vld1q_f64(b + 2));
+        s0 = vfmaq_f64(s0, vld1q_f64(a + 4), vld1q_f64(b + 4));
+        s1 = vfmaq_f64(s1, vld1q_f64(a + 6), vld1q_f64(b + 6));
+        return vaddvq_f64(vaddq_f64(s0, s1));
+#else
+        double s = 0;
+        for (int i = 0; i < 8; ++i) s += a[i] * b[i];
+        return s;
+#endif
+    };
+
+    for (int st = 0; st < 4; ++st) {
         const double *w = STAGES[st];
-        const double d_st = (st < 4) ? 0.75 : delta;
-        auto dot8 = [](const double a[8], const double b[8]) {
-            double s = 0;
-            for (int i = 0; i < 8; ++i) s += a[i] * b[i];
-            return s;
-        };
+        const double d_st = (st < 3) ? 0.75 : delta;
+        for (int i = 0; i < 8; ++i)
+            for (int m = 0; m < 8; ++m) Bw[i][m] = (double)B[i][m] * w[m];
+
         auto gs_range = [&](int lo, int hi) {
             for (int i = lo; i <= hi; ++i) {
-                double v[8], bi[8];
-                for (int m = 0; m < 8; ++m) v[m] = bi[m] = (double)B[i][m] * w[m];
+                const double *bi = Bw[i];
+#ifdef __aarch64__
+                float64x2_t v0 = vld1q_f64(bi + 0);
+                float64x2_t v1 = vld1q_f64(bi + 2);
+                float64x2_t v2 = vld1q_f64(bi + 4);
+                float64x2_t v3 = vld1q_f64(bi + 6);
+                for (int j = 0; j < i; ++j) {
+                    double m_ij = (Bn[j] > 1e-300) ? (dot8(bi, Bs[j]) / Bn[j]) : 0.0;
+                    mu[i][j] = m_ij;
+                    v0 = vfmsq_n_f64(v0, vld1q_f64(Bs[j] + 0), m_ij);
+                    v1 = vfmsq_n_f64(v1, vld1q_f64(Bs[j] + 2), m_ij);
+                    v2 = vfmsq_n_f64(v2, vld1q_f64(Bs[j] + 4), m_ij);
+                    v3 = vfmsq_n_f64(v3, vld1q_f64(Bs[j] + 6), m_ij);
+                }
+                vst1q_f64(Bs[i] + 0, v0);
+                vst1q_f64(Bs[i] + 2, v1);
+                vst1q_f64(Bs[i] + 4, v2);
+                vst1q_f64(Bs[i] + 6, v3);
+                float64x2_t n0 = vfmaq_f64(vmulq_f64(v0, v0), v1, v1);
+                float64x2_t n1 = vfmaq_f64(vmulq_f64(v2, v2), v3, v3);
+                Bn[i] = vaddvq_f64(vaddq_f64(n0, n1));
+#else
+                double v[8];
+                for (int m = 0; m < 8; ++m) v[m] = bi[m];
                 for (int j = 0; j < i; ++j) {
                     mu[i][j] = (Bn[j] > 1e-300) ? (dot8(bi, Bs[j]) / Bn[j]) : 0.0;
                     for (int m = 0; m < 8; ++m) v[m] -= mu[i][j] * Bs[j][m];
                 }
                 for (int m = 0; m < 8; ++m) Bs[i][m] = v[m];
                 Bn[i] = dot8(v, v);
+#endif
             }
         };
         gs_range(0, 7);
@@ -796,11 +838,17 @@ static void lll_8d_i128(i128 B[8][8], double delta = 0.99) {
                     }
                 }
             }
-            if (ch) gs_range(k, k);
+            if (ch) {
+                for (int m = 0; m < 8; ++m) Bw[k][m] = (double)B[k][m] * w[m];
+                gs_range(k, k);
+            }
             if (Bn[k] >= (d_st - mu[k][k - 1] * mu[k][k - 1]) * Bn[k - 1]) {
                 k++;
             } else {
-                for (int m = 0; m < 8; ++m) std::swap(B[k][m], B[k - 1][m]);
+                for (int m = 0; m < 8; ++m) {
+                    std::swap(B[k][m], B[k - 1][m]);
+                    std::swap(Bw[k][m], Bw[k - 1][m]);
+                }
                 gs_range(k - 1, 7);
                 k = std::max(k - 1, 1);
             }
@@ -1349,11 +1397,14 @@ static bool decompose_deg1_side(int side, i64 a0, i64 a1, i64 b0, i64 b1,
 }
 
 // ============================================================================
-// Stage 5A: 15-Core 8D LLL + Bernstein Batch Product-Tree (B = 2^22!) + FLINT
-// Strips ALL ~73,930 split K_f primes <= 4,194,304 from 2,048 norms in ~12ms!
+// Stage 5A & 5B Bernstein Product Trees:
+//   - g_P_split_23: ALL ~140,875 split K_f primes in (256, 2^23] (~0.025s build!)
+//   - g_P_g_18:     ALL ~11,500 split g-side primes in (2048, 2^18] (~0.003s build!)
 // ============================================================================
-static fmpz_t g_P_split_22 = {0};
-static bool g_P_split_22_ready = false;
+static fmpz_t g_P_split_23 = {0};
+static bool g_P_split_23_ready = false;
+static fmpz_t g_P_g_18 = {0};
+static bool g_P_g_18_ready = false;
 
 static void build_fmpz_product_range(const std::vector<u32> &ps, size_t lo, size_t hi, fmpz_t out) {
     if (lo >= hi) { g_flint.fmpz_set_ui(out, 1); return; }
@@ -1376,19 +1427,7 @@ static void build_fmpz_product_range(const std::vector<u32> &ps, size_t lo, size
     g_flint.fmpz_clear(R);
 }
 
-static void init_split_product_22() {
-    if (g_P_split_22_ready) return;
-    auto t0 = std::chrono::steady_clock::now();
-    constexpr u32 B = 1u << 22; // 4,194,304
-    std::vector<uint8_t> comp(B + 1, 0);
-    for (u32 i = 2; (u64)i * i <= B; ++i) {
-        if (!comp[i]) for (u32 j = i * i; j <= B; j += i) comp[j] = 1;
-    }
-    std::vector<u32> ps;
-    ps.reserve(75000);
-    for (u32 p = 257; p <= B; ++p) {
-        if (!comp[p] && (p % 3 == 1) && !is_inert_R(p)) ps.push_back(p);
-    }
+static void build_parallel_product(const std::vector<u32> &ps, fmpz_t out) {
     int nt = std::min(16, std::max(1, (int)std::thread::hardware_concurrency()));
     std::vector<fmpz> chunks(nt, 0);
     std::vector<std::thread> ths;
@@ -1403,7 +1442,6 @@ static void init_split_product_22() {
         });
     }
     for (auto &th : ths) th.join();
-    // Combine chunks in balanced binary tree on main thread
     while (chunks.size() > 1) {
         std::vector<fmpz> nxt((chunks.size() + 1) / 2, 0);
         for (size_t i = 0; i < chunks.size(); i += 2) {
@@ -1420,12 +1458,105 @@ static void init_split_product_22() {
         }
         chunks = std::move(nxt);
     }
-    g_P_split_22[0] = chunks[0];
-    g_P_split_22_ready = true;
+    out[0] = chunks[0];
+}
+
+static void init_split_product_23() {
+    if (g_P_split_23_ready) return;
+    auto t0 = std::chrono::steady_clock::now();
+    constexpr u32 B = 1u << 23; // 8,388,608
+    std::vector<uint8_t> comp(B + 1, 0);
+    for (u32 i = 2; (u64)i * i <= B; ++i) {
+        if (!comp[i]) for (u32 j = i * i; j <= B; j += i) comp[j] = 1;
+    }
+    std::vector<u32> ps;
+    ps.reserve(145000);
+    for (u32 p = 257; p <= B; ++p) {
+        if (!comp[p] && (p % 3 == 1) && !is_inert_R(p)) ps.push_back(p);
+    }
+    build_parallel_product(ps, g_P_split_23);
+    g_P_split_23_ready = true;
     double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    printf("Bernstein split product P(2^22): %zu primes (%zu bits) built in %.2fs!\n",
-           ps.size(), g_flint.fmpz_bits(g_P_split_22), dt);
+    printf("Bernstein split product P(2^23): %zu primes (%zu bits) built in %.2fs!\n",
+           ps.size(), g_flint.fmpz_bits(g_P_split_23), dt);
     fflush(stdout);
+}
+
+static void init_g_product_18() {
+    if (g_P_g_18_ready) return;
+    auto t0 = std::chrono::steady_clock::now();
+    constexpr u32 B = 1u << 18; // 262,144 (matches Metal FB_g!)
+    std::vector<uint8_t> comp(B + 1, 0);
+    for (u32 i = 2; (u64)i * i <= B; ++i) {
+        if (!comp[i]) for (u32 j = i * i; j <= B; j += i) comp[j] = 1;
+    }
+    std::vector<u32> ps;
+    ps.reserve(12000);
+    for (u32 p = 2049; p <= B; ++p) {
+        if (comp[p] || is_inert_R(p)) continue;
+        // Include p iff g(Y) = Y^2 + (X_ABS + 5*t0) has a root mod p for at least one root t0 of h(t)
+        i64 s7 = sqrt_mod64((u64)(p - (7 % p)) % p, p);
+        if (s7 < 0) continue;
+        u64 inv2 = (p + 1) >> 1;
+        u64 ts[2] = { ((p - 1 + (u64)s7) * inv2) % p, ((p - 1 + p - (u64)s7) * inv2) % p };
+        bool has_root = false;
+        for (int ti = 0; ti < 2; ++ti) {
+            u64 gv = (X_ABS % p + 5 * ts[ti]) % p;
+            u64 rhs = (gv == 0) ? 0 : (p - gv);
+            if (sqrt_mod64(rhs, p) >= 0) { has_root = true; break; }
+        }
+        if (has_root) ps.push_back(p);
+    }
+    build_parallel_product(ps, g_P_g_18);
+    g_P_g_18_ready = true;
+    double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    printf("Bernstein g-side product P_g(2^18): %zu primes (%zu bits) built in %.3fs!\n",
+           ps.size(), g_flint.fmpz_bits(g_P_g_18), dt);
+    fflush(stdout);
+}
+
+// Factor a post-tree u256 cofactor (already stripped of all primes <= 262,144!) into primes <= B_lim
+static inline bool factor_cof_post_g18(u256 N, u64 B_lim, int max_bits, std::vector<u64> &primes_out) {
+    int bl = N.bit_length();
+    if (bl <= 1) return true;
+    int max_cof_bits = (max_bits <= 26) ? 124 : (max_bits <= 30) ? 140 : 160;
+    if (bl > max_cof_bits) return false;
+
+    int rho256_steps = (max_bits <= 27) ? 6144 : 10240;
+    int rho128_steps = (max_bits <= 27) ? 12288 : 18432;
+    int rho64_steps  = (max_bits <= 27) ? 24576 : 40960;
+    while (!N.fits_u128()) {
+        u64 d = pollard_rho_u256(N, rho256_steps);
+        if (d <= 1) return false;
+        u64 tmp = d;
+        while (tmp > 1) {
+            u64 f = is_prime64(tmp) ? tmp : pollard_rho64(tmp, rho64_steps);
+            if (f <= 1 || f > B_lim || (is_inert_R(f) && f > 1000)) return false;
+            while (u256_mod_u64(N, f) == 0) { u256_div_u64(N, f); primes_out.push_back(f); }
+            while (tmp % f == 0) tmp /= f;
+        }
+    }
+
+    u128 stack[32]; int sp = 0;
+    stack[sp++] = N.to_u128();
+    while (sp > 0) {
+        u128 cur = stack[--sp];
+        if (cur == 1) continue;
+        bool pr_ok = (cur <= 0xFFFFFFFFFFFFFFFFULL) ? is_prime64((u64)cur) : is_prime128(cur);
+        if (pr_ok) {
+            if (cur > B_lim) return false;
+            u64 pr = (u64)cur;
+            if (is_inert_R(pr) && pr > 1000) return false;
+            primes_out.push_back(pr);
+            continue;
+        }
+        u128 d = (cur <= 0xFFFFFFFFFFFFFFFFULL) ? (u128)pollard_rho64((u64)cur, rho64_steps)
+                                                : pollard_rho128(cur, rho128_steps);
+        if (d <= 1 || d == cur || sp + 2 > 32) return false;
+        stack[sp++] = d;
+        stack[sp++] = cur / d;
+    }
+    return true;
 }
 
 struct SmoothLift {
@@ -1437,8 +1568,8 @@ struct SmoothLift {
 
 static SmoothLift find_initial_smooth_lift(const Fp4 &Z, u64 B_init, u64 seed_base,
                                            const FlatVlogTable *vlogs_opt = nullptr,
-                                           int cof_max_bits = 168) {
-    init_split_product_22();
+                                           int cof_max_bits = 190) {
+    init_split_product_23();
     int nt = std::min(48, std::max(1, (int)std::thread::hardware_concurrency()));
     int max_bits = (int)std::llround(std::log2((double)B_init));
     auto t0 = std::chrono::steady_clock::now();
@@ -1459,7 +1590,7 @@ static SmoothLift find_initial_smooth_lift(const Fp4 &Z, u64 B_init, u64 seed_ba
     auto worker = [&](int tid) {
         pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
         std::mt19937_64 rng(seed_base + (u64)tid * 0x9e3779b97f4a7c15ULL);
-        constexpr size_t BATCH_N = 2048; // 11 tree levels -> ~12ms remainder tree per batch!
+        constexpr size_t BATCH_N = 4096; // 12 tree levels -> ~24ms remainder tree vs P(2^23)!
         struct CandVec {
             u128 e;
             i64 cv[8];
@@ -1470,8 +1601,8 @@ static SmoothLift find_initial_smooth_lift(const Fp4 &Z, u64 B_init, u64 seed_ba
         std::vector<CandVec> batch;
         batch.reserve(BATCH_N);
 
-        // Allocate reusable Bernstein product + remainder trees for BATCH_N = 2048
-        constexpr int LEVELS = 12; // 2^11 = 2048 leaves at level 0, 1 root at level 11
+        // Allocate reusable Bernstein product + remainder trees for BATCH_N = 4096
+        constexpr int LEVELS = 13; // 2^12 = 4096 leaves at level 0, 1 root at level 12
         std::vector<std::vector<fmpz>> prod_tree(LEVELS), rem_tree(LEVELS);
         for (int lv = 0; lv < LEVELS; ++lv) {
             size_t sz = BATCH_N >> lv;
@@ -1590,8 +1721,8 @@ static SmoothLift find_initial_smooth_lift(const Fp4 &Z, u64 B_init, u64 seed_ba
                     g_flint.fmpz_mul(&prod_tree[lv][i], &prod_tree[lv - 1][2 * i], &prod_tree[lv - 1][2 * i + 1]);
                 }
             }
-            // 3. Top-down remainder tree against g_P_split_22 (all ~73,930 split primes <= 2^22!)
-            g_flint.fmpz_mod(&rem_tree[LEVELS - 1][0], g_P_split_22, &prod_tree[LEVELS - 1][0]);
+            // 3. Top-down remainder tree against g_P_split_23 (all ~140,875 split primes <= 2^23!)
+            g_flint.fmpz_mod(&rem_tree[LEVELS - 1][0], g_P_split_23, &prod_tree[LEVELS - 1][0]);
             for (int lv = LEVELS - 2; lv >= 0; --lv) {
                 size_t sz = BATCH_N >> lv;
                 for (size_t i = 0; i < sz; ++i) {
@@ -1599,13 +1730,13 @@ static SmoothLift find_initial_smooth_lift(const Fp4 &Z, u64 B_init, u64 seed_ba
                 }
             }
 
-            // 4. Scan all 2,048 leaves for compact cofactors <= cof_max_bits!
+            // 4. Scan all 4,096 leaves for compact cofactors <= cof_max_bits!
             for (size_t i = 0; i < BATCH_N && !found.load(std::memory_order_relaxed); ++i) {
                 g_flint.fmpz_gcd(g, &prod_tree[0][i], &rem_tree[0][i]);
                 g_flint.fmpz_divexact(cof, &prod_tree[0][i], g);
                 size_t cbits = g_flint.fmpz_bits(cof);
                 if ((int)cbits > cof_max_bits) continue;
-                // Squarefree check w.r.t. <= 2^22 primes: gcd(cof, g) must be 1!
+                // Squarefree check w.r.t. <= 2^23 primes: gcd(cof, g) must be 1!
                 if (g_flint.fmpz_bits(g) > 1 && cbits > 1) {
                     g_flint.fmpz_gcd(sqchk, cof, g);
                     if (g_flint.fmpz_bits(sqchk) > 1) continue;
@@ -1622,9 +1753,9 @@ static SmoothLift find_initial_smooth_lift(const Fp4 &Z, u64 B_init, u64 seed_ba
                 for (uint8_t k = 0; k < batch[i].n_sp; ++k) all_p.push_back(batch[i].sp_small[k]);
                 if (!g_flint.factor_cof_post_tree_kf(cof, ffac1, ffac2, max_bits, B_init, all_p)) continue;
 
-                // WINNER CANDIDATE! Factor the <= 2^22 smooth part `g` cleanly via FLINT!
+                // WINNER CANDIDATE! Factor the <= 2^23 smooth part `g` cleanly via FLINT!
                 if (g_flint.fmpz_bits(g) > 1) {
-                    g_flint.fmpz_factor_smooth(ffac1, g, 22, 0);
+                    g_flint.fmpz_factor_smooth(ffac1, g, 23, 0);
                     if (ffac1->num <= 0) continue;
                     fmpz_t prod_g = {0};
                     g_flint.fmpz_factor_expand(prod_g, ffac1);
@@ -1634,7 +1765,7 @@ static SmoothLift find_initial_smooth_lift(const Fp4 &Z, u64 B_init, u64 seed_ba
                     bool g_ok = true;
                     for (flint_slong fi = 0; fi < ffac1->num; ++fi) {
                         fmpz_t pi = { ffac1->p[fi] };
-                        if (ffac1->exp[fi] > 1 || g_flint.fmpz_bits(pi) > 22 || !g_flint.fmpz_is_probabprime(pi)) {
+                        if (ffac1->exp[fi] > 1 || g_flint.fmpz_bits(pi) > 23 || !g_flint.fmpz_is_probabprime(pi)) {
                             g_ok = false; break;
                         }
                         all_p.push_back((u64)g_flint.fmpz_get_ui(pi));
@@ -1781,8 +1912,10 @@ struct MetalDescentSiever {
     id<MTLCommandQueue> queue = nil;
     id<MTLComputePipelineState> pso_prep = nil, pso_small = nil, pso_large = nil, pso_surv = nil;
     id<MTLBuffer> buf_fb_f_sm = nil, buf_fb_f_lg = nil, buf_fb_g_sm = nil, buf_fb_g_lg = nil;
-    id<MTLBuffer> buf_sqs = nil, buf_prep_f = nil, buf_prep_g = nil;
-    id<MTLBuffer> buf_sieve_f = nil, buf_sieve_g = nil, buf_surv = nil, buf_cnt = nil;
+    // Double-buffered dynamic slots (slot 0 & slot 1) for 100% GPU/CPU overlap!
+    id<MTLBuffer> buf_sqs[2] = {nil, nil}, buf_prep_f[2] = {nil, nil}, buf_prep_g[2] = {nil, nil};
+    id<MTLBuffer> buf_sieve_f[2] = {nil, nil}, buf_sieve_g[2] = {nil, nil};
+    id<MTLBuffer> buf_surv[2] = {nil, nil}, buf_cnt[2] = {nil, nil};
     u32 n_f_sm = 0, n_f_lg = 0, n_g_sm = 0, n_g_lg = 0;
     bool ready = false;
 
@@ -1829,88 +1962,93 @@ struct MetalDescentSiever {
         buf_fb_g_sm = make_buf(fb_g_sm.data(), fb_g_sm.size() * sizeof(FBIdeal));
         buf_fb_g_lg = make_buf(fb_g_lg.data(), fb_g_lg.size() * sizeof(FBIdeal));
 
-        buf_sqs     = make_buf(nullptr, MAX_BATCH * sizeof(DescentSQBasis));
-        buf_prep_f  = make_buf(nullptr, MAX_BATCH * fb_f_sm.size() * sizeof(SmallPrimePrep));
-        buf_prep_g  = make_buf(nullptr, MAX_BATCH * fb_g_sm.size() * sizeof(SmallPrimePrep));
-        buf_sieve_f = make_buf(nullptr, (size_t)MAX_BATCH * BOX_SIZE);
-        buf_sieve_g = make_buf(nullptr, (size_t)MAX_BATCH * BOX_SIZE);
-        buf_surv    = make_buf(nullptr, MAX_SURV * sizeof(Survivor));
-        buf_cnt     = make_buf(nullptr, sizeof(u32));
+        for (int s = 0; s < 2; ++s) {
+            buf_sqs[s]     = make_buf(nullptr, MAX_BATCH * sizeof(DescentSQBasis));
+            buf_prep_f[s]  = make_buf(nullptr, MAX_BATCH * fb_f_sm.size() * sizeof(SmallPrimePrep));
+            buf_prep_g[s]  = make_buf(nullptr, MAX_BATCH * fb_g_sm.size() * sizeof(SmallPrimePrep));
+            buf_sieve_f[s] = make_buf(nullptr, (size_t)MAX_BATCH * BOX_SIZE);
+            buf_sieve_g[s] = make_buf(nullptr, (size_t)MAX_BATCH * BOX_SIZE);
+            buf_surv[s]    = make_buf(nullptr, MAX_SURV * sizeof(Survivor));
+            buf_cnt[s]     = make_buf(nullptr, sizeof(u32));
+        }
 
         double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        printf("Metal GPU ready: %s (FB_f=%u+%u, FB_g=%u+%u, init=%.2fs)!\n",
+        printf("Metal GPU ready: %s (FB_f=%u+%u, FB_g=%u+%u, 2x double-buffered, init=%.2fs)!\n",
                [[dev name] UTF8String], n_f_sm, n_f_lg, n_g_sm, n_g_lg, dt);
         fflush(stdout);
         ready = true;
         return true;
     }
 
-    u32 run_batch(const std::vector<DescentSQBasis> &sqs, u32 slack_f, u32 slack_g, const Survivor *&out_ptr) {
+    id<MTLCommandBuffer> dispatch_async(int s, const std::vector<DescentSQBasis> &sqs, u32 slack_f, u32 slack_g) {
         u32 bsz = (u32)std::min<size_t>(sqs.size(), MAX_BATCH);
-        if (bsz == 0) { out_ptr = nullptr; return 0; }
-        memcpy([buf_sqs contents], sqs.data(), bsz * sizeof(DescentSQBasis));
-        *(u32 *)[buf_cnt contents] = 0;
+        if (bsz == 0) return nil;
+        memcpy([buf_sqs[s] contents], sqs.data(), bsz * sizeof(DescentSQBasis));
+        *(u32 *)[buf_cnt[s] contents] = 0;
 
-        @autoreleasepool {
-            id<MTLCommandBuffer> cb = [queue commandBuffer];
-            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
 
-            auto dispatch2d = [&](id<MTLComputePipelineState> pso, u32 gx, u32 gy, u32 tx, u32 ty) {
-                [enc setComputePipelineState:pso];
-                [enc dispatchThreads:MTLSizeMake(gx, gy, 1)
-                    threadsPerThreadgroup:MTLSizeMake(std::min(tx, gx), std::min(ty, gy), 1)];
-            };
+        auto dispatch2d = [&](id<MTLComputePipelineState> pso, u32 gx, u32 gy, u32 tx, u32 ty) {
+            [enc setComputePipelineState:pso];
+            [enc dispatchThreads:MTLSizeMake(gx, gy, 1)
+                threadsPerThreadgroup:MTLSizeMake(std::min(tx, gx), std::min(ty, gy), 1)];
+        };
 
-            DescentSieveParams pf{bsz, n_f_sm, n_f_lg, slack_f, slack_g, MAX_SURV, 0, 0};
-            [enc setBuffer:buf_fb_f_sm offset:0 atIndex:0];
-            [enc setBuffer:buf_sqs offset:0 atIndex:1];
-            [enc setBuffer:buf_prep_f offset:0 atIndex:2];
-            [enc setBytes:&pf length:sizeof(pf) atIndex:3];
-            dispatch2d(pso_prep, n_f_sm, bsz, 256, 1);
+        DescentSieveParams pf{bsz, n_f_sm, n_f_lg, slack_f, slack_g, MAX_SURV, 0, 0};
+        [enc setBuffer:buf_fb_f_sm offset:0 atIndex:0];
+        [enc setBuffer:buf_sqs[s] offset:0 atIndex:1];
+        [enc setBuffer:buf_prep_f[s] offset:0 atIndex:2];
+        [enc setBytes:&pf length:sizeof(pf) atIndex:3];
+        dispatch2d(pso_prep, n_f_sm, bsz, 256, 1);
 
-            [enc setBuffer:buf_prep_f offset:0 atIndex:0];
-            [enc setBuffer:buf_sieve_f offset:0 atIndex:1];
-            [enc setBytes:&pf length:sizeof(pf) atIndex:2];
-            dispatch2d(pso_small, N_LINES, bsz, 256, 1);
+        [enc setBuffer:buf_prep_f[s] offset:0 atIndex:0];
+        [enc setBuffer:buf_sieve_f[s] offset:0 atIndex:1];
+        [enc setBytes:&pf length:sizeof(pf) atIndex:2];
+        dispatch2d(pso_small, N_LINES, bsz, 256, 1);
 
-            [enc setBuffer:buf_fb_f_lg offset:0 atIndex:0];
-            [enc setBuffer:buf_sqs offset:0 atIndex:1];
-            [enc setBuffer:buf_sieve_f offset:0 atIndex:2];
-            [enc setBytes:&pf length:sizeof(pf) atIndex:3];
-            dispatch2d(pso_large, n_f_lg, bsz, 256, 1);
+        [enc setBuffer:buf_fb_f_lg offset:0 atIndex:0];
+        [enc setBuffer:buf_sqs[s] offset:0 atIndex:1];
+        [enc setBuffer:buf_sieve_f[s] offset:0 atIndex:2];
+        [enc setBytes:&pf length:sizeof(pf) atIndex:3];
+        dispatch2d(pso_large, n_f_lg, bsz, 256, 1);
 
-            DescentSieveParams pg{bsz, n_g_sm, n_g_lg, slack_f, slack_g, MAX_SURV, 1, 0};
-            [enc setBuffer:buf_fb_g_sm offset:0 atIndex:0];
-            [enc setBuffer:buf_sqs offset:0 atIndex:1];
-            [enc setBuffer:buf_prep_g offset:0 atIndex:2];
-            [enc setBytes:&pg length:sizeof(pg) atIndex:3];
-            dispatch2d(pso_prep, n_g_sm, bsz, 256, 1);
+        DescentSieveParams pg{bsz, n_g_sm, n_g_lg, slack_f, slack_g, MAX_SURV, 1, 0};
+        [enc setBuffer:buf_fb_g_sm offset:0 atIndex:0];
+        [enc setBuffer:buf_sqs[s] offset:0 atIndex:1];
+        [enc setBuffer:buf_prep_g[s] offset:0 atIndex:2];
+        [enc setBytes:&pg length:sizeof(pg) atIndex:3];
+        dispatch2d(pso_prep, n_g_sm, bsz, 256, 1);
 
-            [enc setBuffer:buf_prep_g offset:0 atIndex:0];
-            [enc setBuffer:buf_sieve_g offset:0 atIndex:1];
-            [enc setBytes:&pg length:sizeof(pg) atIndex:2];
-            dispatch2d(pso_small, N_LINES, bsz, 256, 1);
+        [enc setBuffer:buf_prep_g[s] offset:0 atIndex:0];
+        [enc setBuffer:buf_sieve_g[s] offset:0 atIndex:1];
+        [enc setBytes:&pg length:sizeof(pg) atIndex:2];
+        dispatch2d(pso_small, N_LINES, bsz, 256, 1);
 
-            [enc setBuffer:buf_fb_g_lg offset:0 atIndex:0];
-            [enc setBuffer:buf_sqs offset:0 atIndex:1];
-            [enc setBuffer:buf_sieve_g offset:0 atIndex:2];
-            [enc setBytes:&pg length:sizeof(pg) atIndex:3];
-            dispatch2d(pso_large, n_g_lg, bsz, 256, 1);
+        [enc setBuffer:buf_fb_g_lg offset:0 atIndex:0];
+        [enc setBuffer:buf_sqs[s] offset:0 atIndex:1];
+        [enc setBuffer:buf_sieve_g[s] offset:0 atIndex:2];
+        [enc setBytes:&pg length:sizeof(pg) atIndex:3];
+        dispatch2d(pso_large, n_g_lg, bsz, 256, 1);
 
-            [enc setBuffer:buf_sieve_f offset:0 atIndex:0];
-            [enc setBuffer:buf_sieve_g offset:0 atIndex:1];
-            [enc setBuffer:buf_sqs offset:0 atIndex:2];
-            [enc setBuffer:buf_surv offset:0 atIndex:3];
-            [enc setBuffer:buf_cnt offset:0 atIndex:4];
-            [enc setBytes:&pg length:sizeof(pg) atIndex:5];
-            dispatch2d(pso_surv, BOX_U32, bsz, 256, 1);
+        [enc setBuffer:buf_sieve_f[s] offset:0 atIndex:0];
+        [enc setBuffer:buf_sieve_g[s] offset:0 atIndex:1];
+        [enc setBuffer:buf_sqs[s] offset:0 atIndex:2];
+        [enc setBuffer:buf_surv[s] offset:0 atIndex:3];
+        [enc setBuffer:buf_cnt[s] offset:0 atIndex:4];
+        [enc setBytes:&pg length:sizeof(pg) atIndex:5];
+        dispatch2d(pso_surv, BOX_U32, bsz, 256, 1);
 
-            [enc endEncoding];
-            [cb commit];
-            [cb waitUntilCompleted];
-        }
-        u32 cnt = std::min(*(u32 *)[buf_cnt contents], MAX_SURV);
-        out_ptr = (const Survivor *)[buf_surv contents];
+        [enc endEncoding];
+        [cb commit];
+        return cb;
+    }
+
+    u32 wait_slot(int s, id<MTLCommandBuffer> cb, const Survivor *&out_ptr) {
+        if (!cb) { out_ptr = nullptr; return 0; }
+        [cb waitUntilCompleted];
+        u32 cnt = std::min(*(u32 *)[buf_cnt[s] contents], MAX_SURV);
+        out_ptr = (const Survivor *)[buf_surv[s] contents];
         return cnt;
     }
 };
@@ -1922,6 +2060,94 @@ struct LineSieveIdeal {
 };
 
 static std::unordered_set<IdealKey, IdealKeyHash> g_dead_ideals;
+
+// Persistent QOS_CLASS_USER_INTERACTIVE thread pool with reusable FLINT 16-leaf Bernstein buffers!
+// Eliminates ~1,100 thread creations + FLINT allocations/cleanups per solve!
+struct SBThreadCtx {
+    static constexpr size_t SB_N = 16;
+    static constexpr int SB_L = 5;
+    fmpz pt[SB_L][SB_N], rt[SB_L][SB_N];
+    fmpz_t gv = {0}, cv = {0}, sqv = {0};
+    fmpz_factor_t fac;
+    bool inited = false;
+    void init() {
+        if (inited) return;
+        memset(pt, 0, sizeof(pt));
+        memset(rt, 0, sizeof(rt));
+        g_flint.fmpz_factor_init(fac);
+        inited = true;
+    }
+    void clear() {
+        if (!inited) return;
+        for (int lv = 0; lv < SB_L; ++lv)
+            for (size_t i = 0; i < (SB_N >> lv); ++i) {
+                g_flint.fmpz_clear(&pt[lv][i]);
+                g_flint.fmpz_clear(&rt[lv][i]);
+            }
+        g_flint.fmpz_clear(gv); g_flint.fmpz_clear(cv); g_flint.fmpz_clear(sqv);
+        g_flint.fmpz_factor_clear(fac);
+        g_flint.flint_cleanup();
+        inited = false;
+    }
+};
+
+struct Stage5BPool {
+    int nt = 0;
+    std::vector<std::thread> threads;
+    std::mutex mtx;
+    std::condition_variable cv_go, cv_done;
+    std::function<void(int, SBThreadCtx &)> cur_fn;
+    uint64_t gen = 0;
+    int active = 0;
+    bool shutdown = false;
+
+    void ensure_init() {
+        if (nt > 0) return;
+        nt = std::min(48, std::max(1, (int)std::thread::hardware_concurrency()));
+        threads.reserve(nt);
+        for (int t = 0; t < nt; ++t) {
+            threads.emplace_back([this, t]() {
+                pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+                SBThreadCtx ctx;
+                ctx.init();
+                uint64_t my_gen = 0;
+                while (true) {
+                    std::unique_lock<std::mutex> lk(mtx);
+                    cv_go.wait(lk, [&]() { return shutdown || gen != my_gen; });
+                    if (shutdown) break;
+                    my_gen = gen;
+                    auto fn = cur_fn;
+                    lk.unlock();
+                    fn(t, ctx);
+                    lk.lock();
+                    if (--active == 0) cv_done.notify_one();
+                }
+                ctx.clear();
+            });
+        }
+    }
+
+    void run(const std::function<void(int, SBThreadCtx &)> &fn) {
+        ensure_init();
+        std::unique_lock<std::mutex> lk(mtx);
+        cur_fn = fn;
+        active = nt;
+        gen++;
+        cv_go.notify_all();
+        cv_done.wait(lk, [&]() { return active == 0; });
+    }
+
+    ~Stage5BPool() {
+        if (nt == 0) return;
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            shutdown = true;
+            cv_go.notify_all();
+        }
+        for (auto &th : threads) if (th.joinable()) th.join();
+    }
+};
+static Stage5BPool g_sb_pool;
 
 static bool descend_ideal(const IdealKey &target,
                           FlatVlogTable &vlogs,
@@ -2106,6 +2332,7 @@ static bool descend_ideal(const IdealKey &target,
         }
     }
 
+    init_g_product_18();
     struct CandRel {
         int score;
         u64 max_cq;
@@ -2118,10 +2345,11 @@ static bool descend_ideal(const IdealKey &target,
     int nt = std::min(48, std::max(1, (int)std::thread::hardware_concurrency()));
     float l2q = (float)std::log2((double)q);
 
-    for (const auto &cfg : stages) {
-        if (std::chrono::steady_clock::now() >= deadline) break;
-
-        std::vector<DescentSQBasis> sqs;
+    // Pre-build tile batches for all stages so GPU slot (s+1) can run WHILE CPU processes slot s!
+    std::vector<std::vector<DescentSQBasis>> stage_sqs(stages.size());
+    for (size_t si = 0; si < stages.size(); ++si) {
+        const auto &cfg = stages[si];
+        auto &sqs = stage_sqs[si];
         sqs.reserve(16);
         auto push_tile = [&](int sk_idx, int tile_idx) {
             if (!sk_ok[sk_idx]) return;
@@ -2148,82 +2376,145 @@ static bool descend_ideal(const IdealKey &target,
         } else {
             for (int t = 8; t < 16; ++t) { push_tile(2, t); push_tile(3, t); }
         }
-        if (sqs.empty()) continue;
+    }
 
-        // Dispatch 8.39M points on Apple Silicon Metal GPU (~12-22ms)!
-        const Survivor *surv_ptr = nullptr;
-        u32 n_surv = g_metal.run_batch(sqs, cfg.slack_f, cfg.slack_g, surv_ptr);
-        if (n_surv == 0) continue;
+    @autoreleasepool {
+        id<MTLCommandBuffer> pending_cb[2] = {nil, nil};
+        if (!stages.empty() && !stage_sqs[0].empty()) {
+            pending_cb[0] = g_metal.dispatch_async(0, stage_sqs[0], stages[0].slack_f, stages[0].slack_g);
+        }
 
-        u64 child_Bf = cfg.child_Bf;
-        u64 child_Bg = cfg.child_Bg;
-        u64 max_unk_q = cfg.max_unk_q;
-        int max_unk = (depth == 6) ? 0 : cfg.max_unk;
-        int child_Bf_bits = (int)std::ceil(std::log2((double)child_Bf));
-        int child_Bg_bits = (int)std::ceil(std::log2((double)child_Bg));
+        for (size_t si = 0; si < stages.size(); ++si) {
+            int cur = (int)(si & 1);
+            int nxt = cur ^ 1;
+            const auto &cfg = stages[si];
+            const auto &sqs = stage_sqs[si];
+            if (sqs.empty()) continue;
 
-        std::atomic<bool> stop_now{false};
-        std::atomic<u32> next_surv{0};
-        std::mutex mtx;
+            // Launch next GPU batch BEFORE waiting on current (hides 12-22ms Metal dispatch!)
+            bool dispatched_next = false;
+            if (si + 1 < stages.size() && !stage_sqs[si + 1].empty() &&
+                std::chrono::steady_clock::now() < deadline) {
+                pending_cb[nxt] = g_metal.dispatch_async(nxt, stage_sqs[si + 1], stages[si + 1].slack_f, stages[si + 1].slack_g);
+                dispatched_next = true;
+            }
 
-        auto worker = [&]() {
-            pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
-            std::vector<u64> pf, pg;
-            std::vector<std::pair<IdealKey, i32>> rf, rg;
-            pf.reserve(24); pg.reserve(24);
-            while (!stop_now.load(std::memory_order_relaxed)) {
-                u32 lo = next_surv.fetch_add(64, std::memory_order_relaxed);
-                if (lo >= n_surv) break;
-                u32 hi = std::min(n_surv, lo + 64);
-                for (u32 idx = lo; idx < hi && !stop_now.load(std::memory_order_relaxed); ++idx) {
-                    Survivor sv = surv_ptr[idx];
-                    const auto &sq = sqs[sv.sq_idx];
-                    u32 cell = sv.cell_idx;
-                    i64 u0 = (i64)(cell & 31u) + sq.off0;
-                    i64 u1 = (i64)((cell >> 5) & 31u) + sq.off1;
-                    i64 u2 = (i64)((cell >> 10) & 31u) + sq.off2;
-                    i64 u3 = (i64)((cell >> 15) & 15u) + sq.off3;
+            const Survivor *surv_ptr = nullptr;
+            u32 n_surv = g_metal.wait_slot(cur, pending_cb[cur], surv_ptr);
+            pending_cb[cur] = nil;
+            if (std::chrono::steady_clock::now() >= deadline) {
+                if (dispatched_next && pending_cb[nxt]) { [pending_cb[nxt] waitUntilCompleted]; pending_cb[nxt] = nil; }
+                break;
+            }
+            if (n_surv == 0) continue;
 
-                    i64 a0 = u0*sq.v[0][0] + u1*sq.v[1][0] + u2*sq.v[2][0] + u3*sq.v[3][0];
-                    i64 a1 = u0*sq.v[0][1] + u1*sq.v[1][1] + u2*sq.v[2][1] + u3*sq.v[3][1];
-                    i64 b0 = u0*sq.v[0][2] + u1*sq.v[1][2] + u2*sq.v[2][2] + u3*sq.v[3][2];
-                    i64 b1 = u0*sq.v[0][3] + u1*sq.v[1][3] + u2*sq.v[2][3] + u3*sq.v[3][3];
-                    if (std::abs(a0) > (1LL << 26) || std::abs(a1) > (1LL << 26) ||
-                        std::abs(b0) > (1LL << 26) || std::abs(b1) > (1LL << 26)) continue;
-                    if (!gcd_R_is_unit(a0, a1, b0, b1)) continue;
+            u64 child_Bf = cfg.child_Bf;
+            u64 child_Bg = cfg.child_Bg;
+            u64 max_unk_q = cfg.max_unk_q;
+            int max_unk = (depth == 6) ? 0 : cfg.max_unk;
+            int child_Bf_bits = (int)std::ceil(std::log2((double)child_Bf));
+            int child_Bg_bits = (int)std::ceil(std::log2((double)child_Bg));
 
-                    u256 nf = eval_norm_f(a0, a1, b0, b1);
-                    u256 ng = eval_norm_g(a0, a1, b0, b1);
-                    if (side == 0) { if (u256_div_u64(nf, q) != 0) continue; }
-                    else           { if (u256_div_u64(ng, q) != 0) continue; }
+            std::atomic<bool> stop_now{false};
+            std::atomic<u32> next_surv{0};
+            std::mutex mtx;
 
-                    if (!factor_smooth_u256(nf, child_Bf, child_Bf_bits, false, pf)) continue;
-                    if (!factor_smooth_u256(ng, child_Bg, child_Bg_bits, true, pg)) continue;
-                    if (side == 0) pf.push_back(q); else pg.push_back(q);
+            g_sb_pool.run([&](int /*tid*/, SBThreadCtx &tctx) {
+                constexpr size_t SB_N = SBThreadCtx::SB_N;
+                constexpr int SB_L = SBThreadCtx::SB_L;
+                struct NgCand {
+                    i64 a0, a1, b0, b1;
+                    u256 ng_rem;
+                    std::vector<u64> pf;
+                    std::vector<u64> pg_small;
+                };
+                std::vector<NgCand> buf;
+                buf.reserve(SB_N);
+                auto &pt = tctx.pt;
+                auto &rt = tctx.rt;
+                auto &gv = tctx.gv;
+                auto &cv = tctx.cv;
+                auto &sqv = tctx.sqv;
+                auto &fac = tctx.fac;
 
-                    if (!decompose_deg1_side(0, a0, a1, b0, b1, pf, rf)) continue;
-                    if (!decompose_deg1_side(1, a0, a1, b0, b1, pg, rg)) continue;
+                std::vector<u64> pf, pg;
+                std::vector<std::pair<IdealKey, i32>> rf, rg;
+                pf.reserve(24); pg.reserve(28);
 
-                    i32 t_exp = 0;
-                    for (auto &[k, e] : (side == 0 ? rf : rg)) if (k == target) t_exp += e;
-                    if (std::abs(t_exp) != 1) continue;
-
-                    bool ok_children = true;
-                    int n_unk = 0;
-                    int score = 0;
-                    u64 max_cq = 0;
-                    for (auto &[k, e] : rf) {
-                        if (k == target) continue;
-                        if (!vlogs.contains(k)) {
-                            n_unk++;
-                            if (cfg.forbid_edge && k.q < (1ULL << 26)) { ok_children = false; break; }
-                            score += (k.q < (1ULL << 26)) ? 5 : 1;
-                            if (k.q > max_cq) max_cq = k.q;
-                            if (n_unk > max_unk || visiting.count(k) || g_dead_ideals.count(k) || failed_local.count(k) || k.q > max_unk_q) { ok_children = false; break; }
-                        }
+                auto flush_ng_buf = [&]() {
+                    size_t M = buf.size();
+                    if (M == 0) return;
+                    for (size_t i = 0; i < M; ++i) {
+                        int nl = 4;
+                        while (nl > 0 && buf[i].ng_rem.w[nl - 1] == 0) nl--;
+                        if (nl == 0) g_flint.fmpz_set_ui(&pt[0][i], 1);
+                        else g_flint.fmpz_set_ui_array(&pt[0][i], (const flint_ulong *)buf[i].ng_rem.w, nl);
                     }
-                    if (ok_children) {
-                        for (auto &[k, e] : rg) {
+                    for (size_t i = M; i < SB_N; ++i) g_flint.fmpz_set_ui(&pt[0][i], 1);
+                    for (int lv = 1; lv < SB_L; ++lv) {
+                        size_t sz = SB_N >> lv;
+                        for (size_t i = 0; i < sz; ++i)
+                            g_flint.fmpz_mul(&pt[lv][i], &pt[lv - 1][2 * i], &pt[lv - 1][2 * i + 1]);
+                    }
+                    g_flint.fmpz_mod(&rt[SB_L - 1][0], g_P_g_18, &pt[SB_L - 1][0]);
+                    for (int lv = SB_L - 2; lv >= 0; --lv) {
+                        size_t sz = SB_N >> lv;
+                        for (size_t i = 0; i < sz; ++i)
+                            g_flint.fmpz_mod(&rt[lv][i], &rt[lv + 1][i >> 1], &pt[lv][i]);
+                    }
+
+                    int max_cof_post = (child_Bg_bits <= 26) ? 124 : (child_Bg_bits <= 30) ? 140 : 160;
+                    for (size_t i = 0; i < M && !stop_now.load(std::memory_order_relaxed); ++i) {
+                        g_flint.fmpz_gcd(gv, &pt[0][i], &rt[0][i]);
+                        g_flint.fmpz_divexact(cv, &pt[0][i], gv);
+                        // Exact multiplicity handling for any p^k (k >= 2) with p in (2048, 262144]!
+                        while (g_flint.fmpz_bits(gv) > 1 && g_flint.fmpz_bits(cv) > 1) {
+                            g_flint.fmpz_gcd(sqv, cv, gv);
+                            if (g_flint.fmpz_bits(sqv) <= 1) break;
+                            g_flint.fmpz_divexact(cv, cv, sqv);
+                            g_flint.fmpz_mul(gv, gv, sqv);
+                        }
+                        size_t cbits = g_flint.fmpz_bits(cv);
+                        if ((int)cbits > max_cof_post) continue;
+
+                        u256 cof_u{{0, 0, 0, 0}};
+                        if (cbits > 0) g_flint.fmpz_get_ui_array((flint_ulong *)cof_u.w, 4, cv);
+                        pg = buf[i].pg_small;
+                        if (!factor_cof_post_g18(cof_u, child_Bg, child_Bg_bits, pg)) continue;
+
+                        // Cofactor is smooth! Factor <= 262,144 smooth part `gv` via FLINT (~0.05ms)
+                        if (g_flint.fmpz_bits(gv) > 1) {
+                            g_flint.fmpz_factor_smooth(fac, gv, 18, 0);
+                            if (fac->num <= 0) continue;
+                            fmpz_t prod_g = {0};
+                            g_flint.fmpz_factor_expand(prod_g, fac);
+                            int eq = g_flint.fmpz_equal(prod_g, gv);
+                            g_flint.fmpz_clear(prod_g);
+                            if (!eq) continue;
+                            bool g_ok = true;
+                            for (flint_slong fi = 0; fi < fac->num; ++fi) {
+                                fmpz_t pi = { fac->p[fi] };
+                                if (g_flint.fmpz_bits(pi) > 18 || !g_flint.fmpz_is_probabprime(pi)) { g_ok = false; break; }
+                                u64 pr = (u64)g_flint.fmpz_get_ui(pi);
+                                for (flint_ulong ex = 0; ex < fac->exp[fi]; ++ex) pg.push_back(pr);
+                            }
+                            if (!g_ok) continue;
+                        }
+
+                        auto &cand = buf[i];
+                        if (side == 0) cand.pf.push_back(q); else pg.push_back(q);
+                        if (!decompose_deg1_side(0, cand.a0, cand.a1, cand.b0, cand.b1, cand.pf, rf)) continue;
+                        if (!decompose_deg1_side(1, cand.a0, cand.a1, cand.b0, cand.b1, pg, rg)) continue;
+
+                        i32 t_exp = 0;
+                        for (auto &[k, e] : (side == 0 ? rf : rg)) if (k == target) t_exp += e;
+                        if (std::abs(t_exp) != 1) continue;
+
+                        bool ok_children = true;
+                        int n_unk = 0;
+                        int score = 0;
+                        u64 max_cq = 0;
+                        for (auto &[k, e] : rf) {
                             if (k == target) continue;
                             if (!vlogs.contains(k)) {
                                 n_unk++;
@@ -2233,43 +2524,106 @@ static bool descend_ideal(const IdealKey &target,
                                 if (n_unk > max_unk || visiting.count(k) || g_dead_ideals.count(k) || failed_local.count(k) || k.q > max_unk_q) { ok_children = false; break; }
                             }
                         }
-                    }
-                    if (!ok_children) continue;
-
-                    std::lock_guard<std::mutex> lk(mtx);
-                    size_t pool_cap = (depth == 0) ? 16 : 6;
-                    if (pooled_rels.size() < pool_cap) {
-                        pooled_rels.push_back({score, max_cq, {a0, a1, b0, b1}, rf, rg});
-                    } else {
-                        size_t wi = 0;
-                        for (size_t ci = 1; ci < pooled_rels.size(); ++ci) {
-                            if (pooled_rels[ci].score > pooled_rels[wi].score ||
-                                (pooled_rels[ci].score == pooled_rels[wi].score && pooled_rels[ci].max_cq > pooled_rels[wi].max_cq))
-                                wi = ci;
+                        if (ok_children) {
+                            for (auto &[k, e] : rg) {
+                                if (k == target) continue;
+                                if (!vlogs.contains(k)) {
+                                    n_unk++;
+                                    if (cfg.forbid_edge && k.q < (1ULL << 26)) { ok_children = false; break; }
+                                    score += (k.q < (1ULL << 26)) ? 5 : 1;
+                                    if (k.q > max_cq) max_cq = k.q;
+                                    if (n_unk > max_unk || visiting.count(k) || g_dead_ideals.count(k) || failed_local.count(k) || k.q > max_unk_q) { ok_children = false; break; }
+                                }
+                            }
                         }
-                        if (score < pooled_rels[wi].score || (score == pooled_rels[wi].score && max_cq < pooled_rels[wi].max_cq))
-                            pooled_rels[wi] = {score, max_cq, {a0, a1, b0, b1}, rf, rg};
+                        if (!ok_children) continue;
+
+                        std::lock_guard<std::mutex> lk(mtx);
+                        size_t pool_cap = (depth == 0) ? 16 : 6;
+                        if (pooled_rels.size() < pool_cap) {
+                            pooled_rels.push_back({score, max_cq, {cand.a0, cand.a1, cand.b0, cand.b1}, rf, rg});
+                        } else {
+                            size_t wi = 0;
+                            for (size_t ci = 1; ci < pooled_rels.size(); ++ci) {
+                                if (pooled_rels[ci].score > pooled_rels[wi].score ||
+                                    (pooled_rels[ci].score == pooled_rels[wi].score && pooled_rels[ci].max_cq > pooled_rels[wi].max_cq))
+                                    wi = ci;
+                            }
+                            if (score < pooled_rels[wi].score || (score == pooled_rels[wi].score && max_cq < pooled_rels[wi].max_cq))
+                                pooled_rels[wi] = {score, max_cq, {cand.a0, cand.a1, cand.b0, cand.b1}, rf, rg};
+                        }
+                        if (score == 0 || (q > (1ULL << 31) && score == 1 && max_cq <= (1ULL << 29))) {
+                            stop_now.store(true);
+                            break;
+                        }
                     }
-                    if (score == 0 || (q > (1ULL << 31) && score == 1 && max_cq <= (1ULL << 29))) {
-                        stop_now.store(true);
-                        break;
+                    buf.clear();
+                };
+
+                while (!stop_now.load(std::memory_order_relaxed)) {
+                    u32 lo = next_surv.fetch_add(64, std::memory_order_relaxed);
+                    if (lo >= n_surv) break;
+                    u32 hi = std::min(n_surv, lo + 64);
+                    for (u32 idx = lo; idx < hi && !stop_now.load(std::memory_order_relaxed); ++idx) {
+                        Survivor sv = surv_ptr[idx];
+                        const auto &sq = sqs[sv.sq_idx];
+                        u32 cell = sv.cell_idx;
+                        i64 u0 = (i64)(cell & 31u) + sq.off0;
+                        i64 u1 = (i64)((cell >> 5) & 31u) + sq.off1;
+                        i64 u2 = (i64)((cell >> 10) & 31u) + sq.off2;
+                        i64 u3 = (i64)((cell >> 15) & 15u) + sq.off3;
+
+                        i64 a0 = u0*sq.v[0][0] + u1*sq.v[1][0] + u2*sq.v[2][0] + u3*sq.v[3][0];
+                        i64 a1 = u0*sq.v[0][1] + u1*sq.v[1][1] + u2*sq.v[2][1] + u3*sq.v[3][1];
+                        i64 b0 = u0*sq.v[0][2] + u1*sq.v[1][2] + u2*sq.v[2][2] + u3*sq.v[3][2];
+                        i64 b1 = u0*sq.v[0][3] + u1*sq.v[1][3] + u2*sq.v[2][3] + u3*sq.v[3][3];
+                        if (std::abs(a0) > (1LL << 26) || std::abs(a1) > (1LL << 26) ||
+                            std::abs(b0) > (1LL << 26) || std::abs(b1) > (1LL << 26)) continue;
+                        if (!gcd_R_is_unit(a0, a1, b0, b1)) continue;
+
+                        u256 nf = eval_norm_f(a0, a1, b0, b1);
+                        u256 ng = eval_norm_g(a0, a1, b0, b1);
+                        if (side == 0) { if (u256_div_u64(nf, q) != 0) continue; }
+                        else           { if (u256_div_u64(ng, q) != 0) continue; }
+
+                        if (!factor_smooth_u256(nf, child_Bf, child_Bf_bits, false, pf)) continue;
+
+                        // Strip tiny primes <= 2048 from ng, then batch through Bernstein P_g(2^18) tree!
+                        pg.clear();
+                        if (ng.is_zero()) continue;
+                        while ((ng.w[0] & 1ULL) == 0) { u256_div_u64(ng, 2); pg.push_back(2); }
+                        bool ng_bad = false;
+                        for (size_t pi = 1; pi < g_fp_small_2k.size(); ++pi) {
+                            if (ng.fits_u64() && ng.w[0] == 1) break;
+                            const FastPrime &fp = g_fp_small_2k[pi];
+                            if (u256_mod_fp(ng, fp) == 0) {
+                                if (is_inert_R(fp.p) && fp.p > 1000) { ng_bad = true; break; }
+                                do { u256_div_u64(ng, fp.p); pg.push_back(fp.p); } while (u256_mod_fp(ng, fp) == 0);
+                            }
+                        }
+                        if (ng_bad) continue;
+                        buf.push_back({a0, a1, b0, b1, ng, pf, pg});
+                        if (buf.size() >= SB_N) flush_ng_buf();
                     }
                 }
+                if (!stop_now.load(std::memory_order_relaxed)) flush_ng_buf();
+            });
+
+            // Instant exit if we found a 0-unknown leaf (or a single <=2^29 child for q > 2^31)!
+            bool done_pooling = stop_now.load();
+            if (!done_pooling && q > (1ULL << 32) && pooled_rels.size() >= 4) {
+                int best_s = 999;
+                for (const auto &pr : pooled_rels) if (pr.score < best_s) best_s = pr.score;
+                if (best_s <= 2) done_pooling = true;
             }
-        };
-
-        std::vector<std::thread> ths;
-        for (int t = 0; t < nt; ++t) ths.emplace_back(worker);
-        for (auto &t : ths) t.join();
-
-        // Instant exit if we found a 0-unknown leaf (or a single <=2^29 child for q > 2^31)!
-        // Otherwise keep pooling remaining cheap Metal batches (~50-80ms each) BEFORE recursing!
-        if (stop_now.load()) break;
-        if (q > (1ULL << 32) && pooled_rels.size() >= 4) {
-            int best_s = 999;
-            for (const auto &pr : pooled_rels) if (pr.score < best_s) best_s = pr.score;
-            if (best_s <= 2) break;
+            if (done_pooling) {
+                if (dispatched_next && pending_cb[nxt]) { [pending_cb[nxt] waitUntilCompleted]; pending_cb[nxt] = nil; }
+                break;
+            }
         }
+        // Guarantee no GPU command buffer remains in flight before recursive calls reuse g_metal!
+        if (pending_cb[0]) { [pending_cb[0] waitUntilCompleted]; pending_cb[0] = nil; }
+        if (pending_cb[1]) { [pending_cb[1] waitUntilCompleted]; pending_cb[1] = nil; }
     }
 
     std::sort(pooled_rels.begin(), pooled_rels.end(), [](const CandRel &a, const CandRel &b) {
@@ -2543,6 +2897,171 @@ static bool build_vlogs_full_cache(const std::string &dir, const SchCtx &sctx) {
 }
 
 // ============================================================================
+// Incremental Edge-Zone Enricher (--enrich-rels <file>)
+// Loads existing vlogs_full.bin, resolves all new 1-unknown ideals from extra
+// relations, verifies 100% exactness mod r, and writes updated vlogs_full.bin!
+// ============================================================================
+static bool enrich_vlogs_from_rels(const std::string &dir, const std::string &rels_path, const SchCtx &sctx) {
+    auto t0 = std::chrono::steady_clock::now();
+    std::array<u128, 3> lam;
+    FlatVlogTable vlogs;
+    std::string full_path = dir + "/vlogs_full.bin";
+    if (!load_vlogs_full(full_path, lam, vlogs)) {
+        printf("Cannot load %s for enrichment!\n", full_path.c_str());
+        return false;
+    }
+    size_t start_count = vlogs.count;
+
+    struct SavedRel { i64 a0, a1, b0, b1; std::vector<u64> pf, pg; };
+    std::vector<SavedRel> rels;
+    {
+        std::ifstream f(rels_path);
+        if (!f.is_open()) { printf("Cannot open %s\n", rels_path.c_str()); return false; }
+        std::string line;
+        auto parse_list = [](const char *s, const char *e, std::vector<u64> &out) {
+            u64 v = 0; bool in_n = false;
+            for (const char *c = s; c < e; ++c) {
+                if (*c >= '0' && *c <= '9') { v = v * 10 + (u64)(*c - '0'); in_n = true; }
+                else if (in_n) { out.push_back(v); v = 0; in_n = false; }
+            }
+            if (in_n) out.push_back(v);
+        };
+        while (std::getline(f, line)) {
+            if (line.empty()) continue;
+            size_t p1 = line.find('|'); if (p1 == std::string::npos) continue;
+            size_t p2 = line.find('|', p1 + 1); if (p2 == std::string::npos) continue;
+            SavedRel sr;
+            if (sscanf(line.c_str(), "%lld %lld %lld %lld",
+                       (long long *)&sr.a0, (long long *)&sr.a1,
+                       (long long *)&sr.b0, (long long *)&sr.b1) != 4) continue;
+            parse_list(line.data() + p1 + 1, line.data() + p2, sr.pf);
+            parse_list(line.data() + p2 + 1, line.data() + line.size(), sr.pg);
+            rels.push_back(std::move(sr));
+        }
+    }
+    printf("Parsed %zu extra relations from %s.\n", rels.size(), rels_path.c_str());
+
+    struct DecRel { i64 v[4]; std::vector<std::pair<IdealKey, i32>> rf, rg; };
+    int nt = std::min(48, std::max(1, (int)std::thread::hardware_concurrency()));
+    std::vector<std::vector<DecRel>> per_th(nt);
+    std::atomic<size_t> next_r{0};
+    {
+        auto worker = [&](int tid) {
+            std::vector<std::pair<IdealKey, i32>> rf, rg;
+            while (true) {
+                size_t lo = next_r.fetch_add(1024);
+                if (lo >= rels.size()) break;
+                size_t hi = std::min(rels.size(), lo + 1024);
+                for (size_t i = lo; i < hi; ++i) {
+                    const auto &sr = rels[i];
+                    if (!decompose_deg1_side(0, sr.a0, sr.a1, sr.b0, sr.b1, sr.pf, rf)) continue;
+                    if (!decompose_deg1_side(1, sr.a0, sr.a1, sr.b0, sr.b1, sr.pg, rg)) continue;
+                    int miss = 0;
+                    for (auto &[k, e] : rf) if (!vlogs.contains(k)) miss++;
+                    for (auto &[k, e] : rg) if (!vlogs.contains(k)) miss++;
+                    if (miss > 0) per_th[tid].push_back({{sr.a0, sr.a1, sr.b0, sr.b1}, rf, rg});
+                }
+            }
+        };
+        std::vector<std::thread> ths;
+        for (int t = 0; t < nt; ++t) ths.emplace_back(worker, t);
+        for (auto &t : ths) t.join();
+    }
+    std::vector<DecRel> cand;
+    for (auto &v : per_th) { for (auto &d : v) cand.push_back(std::move(d)); v.clear(); }
+
+    std::vector<DecRel> verify_list;
+    for (int pass = 0; pass < 30; ++pass) {
+        struct ToSolve { size_t cidx; IdealKey mk; i32 me; };
+        std::vector<ToSolve> batch;
+        std::unordered_set<IdealKey, IdealKeyHash> seen;
+        for (size_t i = 0; i < cand.size(); ++i) {
+            const auto &d = cand[i];
+            int miss = 0; IdealKey mk{}; i32 me = 0;
+            for (const auto &[k, e] : d.rf) if (!vlogs.contains(k)) { miss++; mk = k; me = e; if (miss > 1) break; }
+            if (miss <= 1) for (const auto &[k, e] : d.rg) if (!vlogs.contains(k)) { miss++; mk = k; me = e; if (miss > 1) break; }
+            if (miss == 1 && std::abs(me) == 1 && !seen.count(mk)) {
+                seen.insert(mk);
+                batch.push_back({i, mk, me});
+            }
+        }
+        if (batch.empty()) break;
+        std::vector<u128> vals(batch.size(), 0);
+        std::atomic<size_t> next_b{0};
+        auto worker = [&]() {
+            while (true) {
+                size_t lo = next_b.fetch_add(128);
+                if (lo >= batch.size()) break;
+                size_t hi = std::min(batch.size(), lo + 128);
+                for (size_t j = lo; j < hi; ++j) {
+                    const auto &ts = batch[j];
+                    const auto &d = cand[ts.cidx];
+                    i64 cf[8] = {d.v[0], d.v[1], -d.v[2], -d.v[3], 0, 0, 0, 0};
+                    auto [sf0, sf1] = sctx.eval_f_deg3(cf);
+                    u128 sg0 = sctx.eval_g(d.v[0], d.v[1], d.v[2], d.v[3]);
+                    u128 acc = sub_r(add_r(mul_r(sf0, lam[0]), mul_r(sf1, lam[1])), mul_r(sg0, lam[2]));
+                    i32 t_coeff = 0;
+                    for (const auto &[k, e] : d.rf) {
+                        if (k == ts.mk) t_coeff += e;
+                        else { u128 v = 0; vlogs.find(k, v); acc = (e >= 0) ? add_r(acc, mul_small_r((u32)e, v)) : sub_r(acc, mul_small_r((u32)(-e), v)); }
+                    }
+                    for (const auto &[k, e] : d.rg) {
+                        if (k == ts.mk) t_coeff -= e;
+                        else { u128 v = 0; vlogs.find(k, v); acc = (e >= 0) ? sub_r(acc, mul_small_r((u32)e, v)) : add_r(acc, mul_small_r((u32)(-e), v)); }
+                    }
+                    vals[j] = (t_coeff == 1) ? (acc ? (R_MOD - acc) : 0) : acc;
+                }
+            }
+        };
+        std::vector<std::thread> ths;
+        for (int t = 0; t < nt; ++t) ths.emplace_back(worker);
+        for (auto &t : ths) t.join();
+        for (size_t j = 0; j < batch.size(); ++j) {
+            vlogs.insert(batch[j].mk, vals[j]);
+            if (verify_list.size() < 2000 && (j % 10 == 0)) verify_list.push_back(cand[batch[j].cidx]);
+        }
+        printf("  [enrich pass %d] +%zu ideals (total %zu)\n", pass, batch.size(), vlogs.count);
+        fflush(stdout);
+    }
+
+    size_t bad = 0;
+    for (const auto &d : verify_list) {
+        i64 cf[8] = {d.v[0], d.v[1], -d.v[2], -d.v[3], 0, 0, 0, 0};
+        auto [sf0, sf1] = sctx.eval_f_deg3(cf);
+        u128 sg0 = sctx.eval_g(d.v[0], d.v[1], d.v[2], d.v[3]);
+        u128 acc = sub_r(add_r(mul_r(sf0, lam[0]), mul_r(sf1, lam[1])), mul_r(sg0, lam[2]));
+        for (const auto &[k, e] : d.rf) { u128 v = 0; vlogs.find(k, v); acc = (e >= 0) ? add_r(acc, mul_small_r((u32)e, v)) : sub_r(acc, mul_small_r((u32)(-e), v)); }
+        for (const auto &[k, e] : d.rg) { u128 v = 0; vlogs.find(k, v); acc = (e >= 0) ? sub_r(acc, mul_small_r((u32)e, v)) : add_r(acc, mul_small_r((u32)(-e), v)); }
+        if (acc != 0) bad++;
+    }
+    printf("Enrichment verification on %zu sampled relations: %s (bad=%zu)!\n",
+           verify_list.size(), bad == 0 ? "PASS (100% EXACT!)" : "FAIL!", bad);
+    if (bad > 0) return false;
+    if (vlogs.count == start_count) { printf("No new ideals added.\n"); return true; }
+
+    std::string tmp_path = full_path + ".tmp";
+    std::ofstream fout(tmp_path, std::ios::binary);
+    if (!fout.is_open()) { printf("Cannot write %s\n", tmp_path.c_str()); return false; }
+    fout.write(VLOG_FULL_MAGIC, 8);
+    fout.write((const char *)lam.data(), 3 * sizeof(u128));
+    u32 n_out = (u32)vlogs.count;
+    fout.write((const char *)&n_out, 4);
+    std::vector<VlogEntryDisk> out_buf;
+    out_buf.reserve(n_out);
+    for (const auto &s : vlogs.slots) {
+        if (s.q == 0) continue;
+        out_buf.push_back({s.q, (u32)s.a, (u32)s.b, s.side, s.kind, {0,0,0,0,0,0}, (u64)s.val, (u64)(s.val >> 64)});
+    }
+    fout.write((const char *)out_buf.data(), (std::streamsize)out_buf.size() * (std::streamsize)sizeof(VlogEntryDisk));
+    fout.close();
+    std::rename(tmp_path.c_str(), full_path.c_str());
+    printf("Enriched %s: %zu -> %u ideals (+%zu new!) in %.2fs!\n",
+           full_path.c_str(), start_count, n_out, vlogs.count - start_count,
+           std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+    return true;
+}
+
+// ============================================================================
 // Universal vl_g = vlog(g_T) Binary Cache (since G and Q_2 never change!)
 // ============================================================================
 struct VlgCacheDisk {
@@ -2657,29 +3176,62 @@ static int run_verify_math() {
     }
     printf("  [PASS] libflint in-process fmpz_factor_smooth exact on 160-bit 4x40-bit prime product!\n");
 
-    // 4. Verify Bernstein split product P(2^22) gcd/cofactor extraction
-    init_split_product_22();
-    fmpz_t test_n = {0}, test_r = {0}, test_g = {0}, test_c = {0}, exp_g = {0}, exp_c = {0};
-    // Product of 3 split K_f primes in (256, 2^22] and 2 split K_f primes > 2^22
-    u64 small_kf[3] = {337, 100003, 4194289}; // verify all %3==1 and %7 in {1,2,4}: 337%21=1, 100003%21=1, 4194289%21=1 (check prime!)
-    (void)small_kf;
-    // Pick verified split primes from sieve dynamically so test is self-evident
-    std::vector<u64> sm_p;
-    for (u64 p = 4194000; p < 4194304 && sm_p.size() < 3; ++p)
-        if (is_prime64(p) && (p % 3 == 1) && !is_inert_R(p)) sm_p.push_back(p);
-    g_flint.fmpz_set_ui(exp_g, 1);
-    for (u64 p : sm_p) { fmpz_t fp = {0}; g_flint.fmpz_set_ui(fp, p); g_flint.fmpz_mul(exp_g, exp_g, fp); g_flint.fmpz_clear(fp); }
-    g_flint.fmpz_set_ui(exp_c, ps[0]);
-    { fmpz_t fp = {0}; g_flint.fmpz_set_ui(fp, ps[1]); g_flint.fmpz_mul(exp_c, exp_c, fp); g_flint.fmpz_clear(fp); }
-    g_flint.fmpz_mul(test_n, exp_g, exp_c);
-    g_flint.fmpz_mod(test_r, g_P_split_22, test_n);
-    g_flint.fmpz_gcd(test_g, test_n, test_r);
-    g_flint.fmpz_divexact(test_c, test_n, test_g);
-    bool b_ok = g_flint.fmpz_equal(test_g, exp_g) && g_flint.fmpz_equal(test_c, exp_c);
-    g_flint.fmpz_clear(test_n); g_flint.fmpz_clear(test_r); g_flint.fmpz_clear(test_g);
-    g_flint.fmpz_clear(test_c); g_flint.fmpz_clear(exp_g); g_flint.fmpz_clear(exp_c);
-    if (!b_ok) { printf("FAIL Bernstein P(2^22) extraction!\n"); return 1; }
-    printf("  [PASS] Bernstein P(2^22) product-tree extraction exact on 3x22b * 2x40b test product!\n");
+    // 4. Verify Bernstein split product P(2^23) and g-side product P_g(2^18) (including p^2 multiplicity!)
+    init_split_product_23();
+    init_g_product_18();
+    {
+        fmpz_t test_n = {0}, test_r = {0}, test_g = {0}, test_c = {0}, exp_g = {0}, exp_c = {0};
+        std::vector<u64> sm_p;
+        for (u64 p = 8388000; p < 8388608 && sm_p.size() < 3; ++p)
+            if (is_prime64(p) && (p % 3 == 1) && !is_inert_R(p)) sm_p.push_back(p);
+        g_flint.fmpz_set_ui(exp_g, 1);
+        for (u64 p : sm_p) { fmpz_t fp = {0}; g_flint.fmpz_set_ui(fp, p); g_flint.fmpz_mul(exp_g, exp_g, fp); g_flint.fmpz_clear(fp); }
+        g_flint.fmpz_set_ui(exp_c, ps[0]);
+        { fmpz_t fp = {0}; g_flint.fmpz_set_ui(fp, ps[1]); g_flint.fmpz_mul(exp_c, exp_c, fp); g_flint.fmpz_clear(fp); }
+        g_flint.fmpz_mul(test_n, exp_g, exp_c);
+        g_flint.fmpz_mod(test_r, g_P_split_23, test_n);
+        g_flint.fmpz_gcd(test_g, test_n, test_r);
+        g_flint.fmpz_divexact(test_c, test_n, test_g);
+        bool b_ok = g_flint.fmpz_equal(test_g, exp_g) && g_flint.fmpz_equal(test_c, exp_c);
+        g_flint.fmpz_clear(test_n); g_flint.fmpz_clear(test_r); g_flint.fmpz_clear(test_g);
+        g_flint.fmpz_clear(test_c); g_flint.fmpz_clear(exp_g); g_flint.fmpz_clear(exp_c);
+        if (!b_ok) { printf("FAIL Bernstein P(2^23) extraction!\n"); return 1; }
+        printf("  [PASS] Bernstein P(2^23) product-tree extraction exact on 3x23b * 2x40b test product!\n");
+    }
+    {
+        // Verify P_g(2^18) with a repeated prime factor p^2 * q * big_cofactor!
+        std::vector<u64> gp;
+        for (u64 p = 260000; p < 262144 && gp.size() < 2; ++p) {
+            if (!is_prime64(p) || is_inert_R(p)) continue;
+            i64 s7 = sqrt_mod64((u64)(p - (7 % p)) % p, p);
+            if (s7 < 0) continue;
+            u64 t0 = ((p - 1 + (u64)s7) * ((p + 1) >> 1)) % p;
+            u64 gv = (X_ABS % p + 5 * t0) % p;
+            if (sqrt_mod64(gv ? p - gv : 0, p) >= 0) gp.push_back(p);
+        }
+        fmpz_t test_n = {0}, test_r = {0}, gv = {0}, cv = {0}, sqv = {0}, exp_g = {0}, exp_c = {0};
+        g_flint.fmpz_set_ui(exp_g, gp[0]);
+        { fmpz_t fp = {0}; g_flint.fmpz_set_ui(fp, gp[0]); g_flint.fmpz_mul(exp_g, exp_g, fp); g_flint.fmpz_clear(fp); }
+        { fmpz_t fp = {0}; g_flint.fmpz_set_ui(fp, gp[1]); g_flint.fmpz_mul(exp_g, exp_g, fp); g_flint.fmpz_clear(fp); }
+        g_flint.fmpz_set_ui(exp_c, ps[0]);
+        g_flint.fmpz_mul(test_n, exp_g, exp_c);
+        g_flint.fmpz_mod(test_r, g_P_g_18, test_n);
+        g_flint.fmpz_gcd(gv, test_n, test_r);
+        g_flint.fmpz_divexact(cv, test_n, gv);
+        while (g_flint.fmpz_bits(gv) > 1 && g_flint.fmpz_bits(cv) > 1) {
+            g_flint.fmpz_gcd(sqv, cv, gv);
+            if (g_flint.fmpz_bits(sqv) <= 1) break;
+            g_flint.fmpz_divexact(cv, cv, sqv);
+            g_flint.fmpz_mul(gv, gv, sqv);
+        }
+        u256 cof_u{{0, 0, 0, 0}};
+        g_flint.fmpz_get_ui_array((flint_ulong *)cof_u.w, 4, cv);
+        bool g_ok = g_flint.fmpz_equal(gv, exp_g) && g_flint.fmpz_equal(cv, exp_c) && cof_u.fits_u64() && cof_u.w[0] == ps[0];
+        g_flint.fmpz_clear(test_n); g_flint.fmpz_clear(test_r); g_flint.fmpz_clear(gv);
+        g_flint.fmpz_clear(cv); g_flint.fmpz_clear(sqv); g_flint.fmpz_clear(exp_g); g_flint.fmpz_clear(exp_c);
+        if (!g_ok) { printf("FAIL Bernstein P_g(2^18) p^2 extraction!\n"); return 1; }
+        printf("  [PASS] Bernstein P_g(2^18) Stage 5B extraction exact on p^2 * q * 40b cofactor!\n");
+    }
     return 0;
 }
 
@@ -2692,8 +3244,10 @@ int main(int argc, char **argv) {
     bool build_cache = false;
     bool verify_math = false;
     bool no_vlg_cache = false;
-    u64 B_init = 1ULL << 46; // Bernstein P(2^22) tree finds <=2^46 lift in ~2-5s, Metal descends in ~3-7s!
-    int cof_max_bits = 192;
+    bool snipe_stdin = false;
+    std::string enrich_rels;
+    u64 B_init = 1ULL << 46; // Bernstein P(2^23) tree + NEON LLL finds <=2^46 lift fast, Metal descends in ~2-5s!
+    int cof_max_bits = 190;
     u64 seed_h = 0xBBBB2222ULL;
 
     for (int i = 1; i < argc; ++i) {
@@ -2702,6 +3256,8 @@ int main(int argc, char **argv) {
         else if (a == "--src-dir" && i + 1 < argc) src_dir = argv[++i];
         else if (a == "--test-smooth") test_smooth = true;
         else if (a == "--build-cache") build_cache = true;
+        else if (a == "--enrich-rels" && i + 1 < argc) enrich_rels = argv[++i];
+        else if (a == "--snipe-stdin") snipe_stdin = true;
         else if (a == "--verify-math") verify_math = true;
         else if (a == "--no-vlg-cache") no_vlg_cache = true;
         else if (a == "--b-init" && i + 1 < argc) B_init = std::stoull(argv[++i]);
@@ -2722,29 +3278,37 @@ int main(int argc, char **argv) {
     if (build_cache) {
         return build_vlogs_full_cache(dir, sctx) ? 0 : 1;
     }
-
-    // Initialize Metal GPU 4D Lattice Siever for Stage 5B!
-    if (!test_smooth) {
-        if (!g_metal.init(src_dir + "/descent_sieve.metal")) return 1;
+    if (!enrich_rels.empty()) {
+        return enrich_vlogs_from_rels(dir, enrich_rels, sctx) ? 0 : 1;
     }
 
-    // Load g_T and h_T from targets.json
-    std::ifstream ft(dir + "/targets.json");
-    if (!ft.is_open()) { printf("Cannot open %s/targets.json\n", dir.c_str()); return 1; }
-    std::string jtxt((std::istreambuf_iterator<char>(ft)), std::istreambuf_iterator<char>());
-    auto extract_fp4 = [&](const std::string &key) -> Fp4 {
-        size_t pos = jtxt.find("\"" + key + "\"");
-        std::vector<u128> vals;
-        while (vals.size() < 4) {
-            pos = jtxt.find("\"0x", pos);
-            size_t end = jtxt.find('"', pos + 1);
-            vals.push_back(parse_hex128(jtxt.substr(pos + 1, end - pos - 1)));
-            pos = end + 1;
-        }
-        return {{vals[0], vals[1]}, {vals[2], vals[3]}};
-    };
-    Fp4 g_T = extract_fp4("g_T");
-    Fp4 h_T = extract_fp4("h_T");
+    // Initialize Metal GPU 4D Lattice Siever + Bernstein product trees up front!
+    if (!test_smooth) {
+        if (!g_metal.init(src_dir + "/descent_sieve.metal")) return 1;
+        init_split_product_23();
+        init_g_product_18();
+    }
+
+    // Load g_T and h_T from targets.json (skipped in --snipe-stdin mode!)
+    Fp4 g_T{}, h_T{};
+    if (!snipe_stdin) {
+        std::ifstream ft(dir + "/targets.json");
+        if (!ft.is_open()) { printf("Cannot open %s/targets.json\n", dir.c_str()); return 1; }
+        std::string jtxt((std::istreambuf_iterator<char>(ft)), std::istreambuf_iterator<char>());
+        auto extract_fp4 = [&](const std::string &key) -> Fp4 {
+            size_t pos = jtxt.find("\"" + key + "\"");
+            std::vector<u128> vals;
+            while (vals.size() < 4) {
+                pos = jtxt.find("\"0x", pos);
+                size_t end = jtxt.find('"', pos + 1);
+                vals.push_back(parse_hex128(jtxt.substr(pos + 1, end - pos - 1)));
+                pos = end + 1;
+            }
+            return {{vals[0], vals[1]}, {vals[2], vals[3]}};
+        };
+        g_T = extract_fp4("g_T");
+        h_T = extract_fp4("h_T");
+    }
 
     if (test_smooth) {
         printf("=== Self-testing Stage 5A (B_init = 2^%.0f, cof_bits = %d) ===\n",
@@ -2799,8 +3363,44 @@ int main(int argc, char **argv) {
         }
     };
 
-    u128 vl_g = 0;
     std::string vlg_cache_path = dir + "/vl_g_cache.bin";
+    if (snipe_stdin) {
+        // Pre-warmed zero-overhead sniper loop: Metal, vlogs_full.bin, P(2^23), P_g(2^18), and thread pool are all hot in RAM!
+        g_sb_pool.ensure_init();
+        printf("READY\n");
+        fflush(stdout);
+        std::string line;
+        while (std::getline(std::cin, line)) {
+            if (line.empty()) continue;
+            if (line == "QUIT" || line == "EXIT") break;
+            std::istringstream iss(line);
+            std::string cmd;
+            iss >> cmd;
+            if (cmd != "SOLVE") continue;
+            std::string s[8];
+            bool ok_parse = true;
+            for (int k = 0; k < 8; ++k) if (!(iss >> s[k])) ok_parse = false;
+            if (!ok_parse) { printf("ERROR bad SOLVE args\n"); fflush(stdout); continue; }
+            auto ts = std::chrono::steady_clock::now();
+            Fp4 g_in = {{parse_hex128(s[0]), parse_hex128(s[1])}, {parse_hex128(s[2]), parse_hex128(s[3])}};
+            Fp4 h_in = {{parse_hex128(s[4]), parse_hex128(s[5])}, {parse_hex128(s[6]), parse_hex128(s[7])}};
+            u128 vl_g = 0;
+            if (!no_vlg_cache && load_vlg_cache(vlg_cache_path, g_in, vl_g)) {
+                // instant 0.00s cache hit!
+            } else {
+                vl_g = compute_target_vlog("g_T = e_T(G, Q_2)", g_in, 0xAAAA1111ULL);
+                save_vlg_cache(vlg_cache_path, g_in, vl_g);
+            }
+            u128 vl_h = compute_target_vlog("h_T = e_T(Q, Q_2)", h_in, seed_h++);
+            u128 d = mul_r(vl_h, inv_r(vl_g));
+            long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - ts).count();
+            printf("RESULT 0x%016llx%016llx %lld\n", (unsigned long long)(d >> 64), (unsigned long long)d, ms);
+            fflush(stdout);
+        }
+        return 0;
+    }
+
+    u128 vl_g = 0;
     if (!no_vlg_cache && load_vlg_cache(vlg_cache_path, g_T, vl_g)) {
         printf("Loaded cached vl_g = 0x%016llx%016llx from %s (0.00s)!\n",
                (unsigned long long)(vl_g >> 64), (unsigned long long)vl_g, vlg_cache_path.c_str());

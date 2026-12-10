@@ -2,7 +2,7 @@
 
 End-to-end **Special Extended Tower Number Field Sieve (SexTNFS)** solver for the [ecdlp.live](https://ecdlp.live/curve/mnt4-126) **MNT4-126** pairing-friendly curve ($k = 4$, 126-bit prime order $r$, 504-bit target field $\mathbb{F}_{p^4}^*$).
 
-Because Stages 1–4 depend only on the curve and target field (not the daily public key $Q$), the precomputed virtual logarithm database (`data/vlogs_full.bin`, 2,454,358 ideals) and universal generator cache (`data/vl_g_cache.bin`) can be reused to break any new daily round on Apple Silicon in **~5–15 seconds** (using a Bernstein $P(2^{22})$ product-tree Stage 5A + Metal GPU 4D lattice siever Stage 5B).
+Because Stages 1–4 depend only on the curve and target field (not the daily public key $Q$), the precomputed virtual logarithm database (`data/vlogs_full.bin`, 2,457,196 ideals) and universal generator cache (`data/vl_g_cache.bin`) can be reused to break any new daily round on Apple Silicon in **~5–10 seconds** (ARM64 NEON 8D LLL + Bernstein $P(2^{23})$ product tree in Stage 5A, double-buffered Metal GPU 4D lattice siever + Bernstein $P_g(2^{18})$ survivor tree in Stage 5B).
 
 ## Directory Layout
 
@@ -66,15 +66,15 @@ Run GPU Wiedemann + FLINT Half-GCD Berlekamp-Massey (`src/flint_bm.py`) and back
 
 ---
 
-## Fast Daily Solve (~5–15 Seconds on Apple Silicon)
+## Fast Daily Solve (~5–10 Seconds on Apple Silicon)
 
-With `data/vlogs_full.bin` (2,454,358 resolved ideals, built once via `./bin/descent --build-cache`) and `data/vl_g_cache.bin` precomputed, solving any new daily challenge from [ecdlp.live/curve/mnt4-126](https://ecdlp.live/curve/mnt4-126) is a single command:
+With `data/vlogs_full.bin` (2,457,196 resolved ideals, built once via `./bin/descent --build-cache` and incrementally enrichable via `--enrich-rels <file>`) and `data/vl_g_cache.bin` precomputed, solving any new daily challenge from [ecdlp.live/curve/mnt4-126](https://ecdlp.live/curve/mnt4-126) is a single command:
 
 ```bash
 python3 src/daily_solve.py --submit
 ```
 
-To snipe the next midnight UTC round drop automatically (preventing macOS sleep):
+To snipe the next midnight UTC round drop automatically (pre-warms Metal shaders, `vlogs_full.bin`, Bernstein trees, and the 15-thread pool 15s before `00:00:00 UTC`, polls with cache-busting at `23:59:59 UTC`, and solves + verifies + signs in-process with `< 15 ms` overhead):
 
 ```bash
 caffeinate -is python3 src/daily_solve.py --wait-next --submit
@@ -86,11 +86,11 @@ caffeinate -is python3 src/daily_solve.py --wait-next --submit
    ```bash
    python3 src/pairing_mnt4_126.py --round <ROUND> --qx <Qx_HEX> --qy <Qy_HEX>
    ```
-2. **Stage 5 Individual Logarithm Descent** (15-core 8D LLL + Bernstein $P(2^{22})$ product tree + in-process `libflint` Stage 5A, Metal GPU 4D special-$q$ lattice siever `src/descent_sieve.metal` Stage 5B):
+2. **Stage 5 Individual Logarithm Descent** (ARM64 NEON 8D LLL + Bernstein $P(2^{23})$ product tree + in-process `libflint` Stage 5A; double-buffered Metal GPU 4D special-$q$ lattice siever `src/descent_sieve.metal` + persistent thread pool + Bernstein $P_g(2^{18})$ survivor tree Stage 5B):
    ```bash
    ./bin/descent --dir data --src-dir src
    ```
-   *(Run `./bin/descent --verify-math` to self-test modular arithmetic, degree-3 norms, FLINT, and the Bernstein product tree.)*
+   *(Run `./bin/descent --verify-math` to self-test modular arithmetic, degree-3 norms, FLINT, $P(2^{23})$, and $P_g(2^{18})$ with $p^2$ multiplicity.)*
 3. **Verify $d \cdot G = Q$ and Submit Proof**:
    ```bash
    python3 src/prove.py --d <D_HEX> --handle DrWhax --round <ROUND> --submit
