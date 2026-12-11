@@ -1,0 +1,4 @@
+curve=mnt4-126
+round=34714612
+d_hex=0x122407818d540d76bfb2859452725e2d
+handle=DrWhax

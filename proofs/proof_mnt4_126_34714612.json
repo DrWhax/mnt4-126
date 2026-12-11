@@ -1,0 +1,11 @@
+{
+  "d_hex": "0x122407818d540d76bfb2859452725e2d",
+  "payload": {
+    "curve_id": "mnt4-126",
+    "round": 34714612,
+    "handle": "DrWhax",
+    "signature_hex": "1994f4ade2404255f9150b4313a5d334162e2a4304986e3874de990f91a3891f",
+    "client_meta": "solved by DrWhax (SexTNFS Bernstein+Metal M5 Pro)",
+    "compute_ms": 14333
+  }
+}
