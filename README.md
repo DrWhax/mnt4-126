@@ -68,6 +68,20 @@ Run GPU Wiedemann + FLINT Half-GCD Berlekamp-Massey (`src/flint_bm.py`) and back
 ./bin/linalg --dir data --src-dir src
 ```
 
+### One-Time GPU Compute & Cost (Runpod)
+
+Stages 1–4 were executed via a one-time CUDA burst on Runpod Secure Cloud (Dec 8–9, 2026) alongside local Apple Silicon sieving:
+
+| GPU | Pods (GPUs) | Rate | GPU-Hours | Cost (incl. disk) |
+| --- | --- | --- | --- | --- |
+| NVIDIA RTX 5090 | 5 (5) | $1.39/hr | 9.80 | $13.69 |
+| NVIDIA RTX PRO 6000 Blackwell (Server) | 3 (4) | $2.69/hr | 5.19 | $14.00 |
+| NVIDIA RTX 4090 | 1 (1) | $0.89/hr | 1.83 | $1.64 |
+| NVIDIA RTX PRO 4500 Blackwell (Server) | 1 (1) | $0.72/hr | 0.96 | $0.70 |
+| **Total** | **10 (11)** | — | **17.78** | **$30.03** |
+
+*(GPU compute: $29.91; pod disk: $0.12. Daily Stage 5 solves run 100% locally on Apple Silicon at $0.)*
+
 ---
 
 ## Fast Daily Solve (~5–10 Seconds on Apple Silicon)
