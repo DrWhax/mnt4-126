@@ -1,3 +1,7 @@
+# LLM 
+
+This was made with Gemini Neon on high reasoning.
+
 # MNT4-126 SexTNFS Solver
 
 End-to-end **Special Extended Tower Number Field Sieve (SexTNFS)** solver for the [ecdlp.live](https://ecdlp.live/curve/mnt4-126) **MNT4-126** pairing-friendly curve ($k = 4$, 126-bit prime order $r$, 504-bit target field $\mathbb{F}_{p^4}^*$).
